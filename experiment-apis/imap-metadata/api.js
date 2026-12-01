@@ -357,6 +357,17 @@ var imapMetadata = class extends ExtensionAPI {
             fail(this.unsupported("The server does not support IMAP METADATA"));
             return;
           }
+          // Without UTF8=ACCEPT (RFC 6855), tmail-backend replaces the
+          // non-ASCII characters of quoted values with "?".
+          if (capabilities && capabilities.includes("ENABLE") && capabilities.includes("UTF8=ACCEPT")) {
+            state = "enable";
+            sendCommand("ENABLE UTF8=ACCEPT");
+            return;
+          }
+          getMetadata();
+        };
+
+        const getMetadata = () => {
           state = "getmetadata";
           sendCommand(`GETMETADATA "INBOX" (DEPTH infinity) ${metadataPath}`);
         };
@@ -449,6 +460,11 @@ var imapMetadata = class extends ExtensionAPI {
                     reject(new Error("Login failed: " + line));
                     cleanup();
                     return;
+                  }
+                } else if (state === "enable") {
+                  // A refused ENABLE only costs the non-ASCII characters.
+                  if (line.match(/^A\d+ (OK|NO|BAD)/)) {
+                    getMetadata();
                   }
                 } else if (state === "getmetadata") {
                   if (line.startsWith("* METADATA")) {

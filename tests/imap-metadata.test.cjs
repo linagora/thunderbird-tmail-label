@@ -345,3 +345,20 @@ test("reports network failures as a short sentence, not the raw XPCOM error", as
   assert.equal(api.readableError(new Error("Login failed: A1 NO bad password")), "the server refused the login");
   assert.equal(api.readableError(new Error("The server does not offer STARTTLS")), "The server does not offer STARTTLS");
 });
+
+test("enables UTF8=ACCEPT before GETMETADATA when the server offers it", async () => {
+  const label = bytes('* METADATA "INBOX" (/private/vendor/tmail/labels/l1/keyword "kw1" /private/vendor/tmail/labels/l1/displayname "Équipe RH")');
+  const server = (enable) => (tag, command) =>
+    command.startsWith("ENABLE") ? [...(enable === "OK" ? ["* ENABLED UTF8=ACCEPT"] : []), `${tag} ${enable} done`]
+      : command.startsWith("GETMETADATA") ? [label, `${tag} OK done`] : [`${tag} OK done`];
+  for (const enable of ["OK", "NO", "BAD"]) {
+    const writes = [];
+    const labels = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE UTF8=ACCEPT] ready", server(enable), { writes });
+    assert.deepEqual(writes.map(write => write.command.split(" ")[1]), ["LOGIN", "ENABLE", "GETMETADATA", "LOGOUT"]);
+    assert.equal(writes[1].command, "A2 ENABLE UTF8=ACCEPT");
+    assert.equal(labels[0].displayName, "Équipe RH");
+  }
+  const writes = [];
+  await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE] ready", server("OK"), { writes });
+  assert.deepEqual(writes.map(write => write.command.split(" ")[1]), ["LOGIN", "GETMETADATA", "LOGOUT"]);
+});
