@@ -122,6 +122,23 @@ var imapMetadata = class extends ExtensionAPI {
         },
 
         /**
+         * Set the Bcc of a Thunderbird identity: the identities API has no
+         * bcc. An empty bcc turns the automatic Bcc off.
+         */
+        async setIdentityBcc(identityId, bcc) {
+          const accountManager = Cc[
+            "@mozilla.org/messenger/account-manager;1"
+          ].getService(Ci.nsIMsgAccountManager);
+          // getIdentity would create a missing identity
+          const identity = accountManager.allIdentities.find(i => i.key === identityId);
+          if (!identity) {
+            throw new ExtensionError(`Unknown identity: ${identityId}`);
+          }
+          identity.doBcc = !!bcc;
+          identity.doBccList = bcc || "";
+        },
+
+        /**
          * Test if an account supports TMail METADATA labels
          */
         async testConnection(accountId) {
