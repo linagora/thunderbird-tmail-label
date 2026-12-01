@@ -177,6 +177,17 @@
         ]
       },
       {
+        "name": "putTag",
+        "type": "function",
+        "description": "Create the Thunderbird tag of a label keyword, or rename it. Unlike messages.tags, the name may already be used by another key: same-named labels of different accounts each keep their own tag.",
+        "async": true,
+        "parameters": [
+          { "name": "key", "type": "string", "description": "The label's IMAP keyword" },
+          { "name": "name", "type": "string", "description": "The label's display name" },
+          { "name": "color", "type": "string", "optional": true, "description": "Colour as #RRGGBB" }
+        ]
+      },
+      {
         "name": "testConnection",
         "type": "function",
         "description": "Test if an account supports TMail METADATA labels",

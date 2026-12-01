@@ -5,6 +5,9 @@
 var { ExtensionCommon } = ChromeUtils.importESModule(
   "resource://gre/modules/ExtensionCommon.sys.mjs"
 );
+var { ExtensionError } = ChromeUtils.importESModule(
+  "resource://gre/modules/ExtensionUtils.sys.mjs"
+);
 
 /**
  * Twake Mail for Thunderbird - IMAP Metadata Experiment API
@@ -88,6 +91,34 @@ var imapMetadata = class extends ExtensionAPI {
             console.error("Twake Mail: getIdentities error", error);
             return { success: false, error: error.message || String(error), unsupported: !!error.unsupported };
           }
+        },
+
+        /**
+         * Create the tag `key`, or rename it, without the unique-name check of
+         * messages.tags: Thunderbird tags are global, and every account's
+         * labels need their own tag under their own keyword, even when two
+         * accounts use the same label name.
+         */
+        async putTag(key, name, color) {
+          key = String(key).toLowerCase();
+          // An IMAP keyword is an atom: no space, control or special character.
+          if (!key || /[\s\x00-\x1f\x7f(){}%*"\\\]]/.test(key)) {
+            throw new ExtensionError(`Invalid tag key: ${key}`);
+          }
+          const tags = Cc["@mozilla.org/messenger/tagservice;1"].getService(
+            Ci.nsIMsgTagService
+          );
+          if (tags.isValidKey(key)) {
+            if (tags.getTagForKey(key) !== name) {
+              tags.setTagForKey(key, name);
+            }
+            if (color) {
+              tags.setColorForKey(key, color);
+            }
+          } else {
+            tags.addTagForKey(key, name, color || "", "");
+          }
+          return key;
         },
 
         /**
