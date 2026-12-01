@@ -95,3 +95,28 @@ test("removing a label keeps a tag that another account still uses", async () =>
   await labels.syncAll();
   assert.deepEqual(deleted, ["shared-kw"]);
 });
+
+test("a label without colour gets a palette colour from its keyword, not used by another tag", async () => {
+  const label = { id: "long", keyword: "long-kw", displayName: "Very long label" };
+  const colours = [];
+  for (let run = 0; run < 2; run++) {
+    // A new background page (restart), with the tags created in another order.
+    const server = { alice: run ? [label] : [{ id: "c", keyword: "c-kw", displayName: "Other" }, label] };
+    const { labels, tags } = services(server);
+    await labels.init();
+    await labels.syncAll();
+    colours.push(tags.get("long-kw").color);
+  }
+  assert.equal(colours[0], colours[1]);
+
+  const { labels, tags } = services({ alice: [label] });
+  await labels.init();
+  tags.set("x", { key: "x", tag: "Customer", color: colours[0] });
+  await labels.syncAll();
+  assert.notEqual(tags.get("long-kw").color, colours[0]);
+  await labels.syncAll();
+  const kept = tags.get("long-kw").color;
+  tags.delete("x");
+  await labels.syncAll();
+  assert.equal(tags.get("long-kw").color, kept);
+});

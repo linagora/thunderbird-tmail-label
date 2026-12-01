@@ -17,9 +17,6 @@ const LabelSyncService = {
   // Label mapping: accountId -> { labelId -> { tmailLabel, tbTagKey } }
   _labelMap: new Map(),
 
-  // Color assignment tracking
-  _colorIndex: 0,
-
   /**
    * Initialize the sync service
    */
@@ -272,9 +269,14 @@ const LabelSyncService = {
       (label.color && existingTag.color !== label.color.toUpperCase());
     if (needsUpdate) {
       // Keep the colour of an existing tag unless the label sets one.
-      const color = label.color || (existingTag ? undefined : this._getNextColor());
+      const color = label.color || (existingTag ? undefined : this._paletteColor(tbTagKey, tbTagsByKey));
       try {
         await browser.imapMetadata.putTag(tbTagKey, label.displayName, color);
+        tbTagsByKey.set(tbTagKey, {
+          key: tbTagKey,
+          tag: label.displayName,
+          color: (color || existingTag.color).toUpperCase(),
+        });
         console.log(
           existingTag ? "Twake Mail: Updated tag" : "Twake Mail: Created tag",
           tbTagKey,
@@ -290,15 +292,24 @@ const LabelSyncService = {
   },
 
   /**
-   * Get next color from the palette
+   * Palette colour of a new tag for a label without colour. It depends on the
+   * keyword only, so it is the same after a restart or a recreated tag; a
+   * colour that another tag already uses is skipped while one is left.
    */
-  _getNextColor() {
-    const color =
-      TWAKE_MAIL.DEFAULT_COLORS[
-        this._colorIndex % TWAKE_MAIL.DEFAULT_COLORS.length
-      ];
-    this._colorIndex++;
-    return color;
+  _paletteColor(keyword, tbTagsByKey) {
+    const palette = TWAKE_MAIL.DEFAULT_COLORS;
+    let hash = 0x811c9dc5; // FNV-1a
+    for (const char of keyword) {
+      hash = Math.imul(hash ^ char.codePointAt(0), 0x01000193) >>> 0;
+    }
+    const used = new Set(
+      Array.from(tbTagsByKey.values(), (t) => (t.color || "").toUpperCase())
+    );
+    for (let i = 0; i < palette.length; i++) {
+      const color = palette[(hash + i) % palette.length];
+      if (!used.has(color.toUpperCase())) return color;
+    }
+    return palette[hash % palette.length];
   },
 
   /**
