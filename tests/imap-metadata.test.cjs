@@ -323,3 +323,25 @@ test("reports a malformed METADATA response instead of an empty list", async () 
     command.startsWith("GETMETADATA") ? [`* METADATA "INBOX" (${P}/id {bad})`, `${tag} OK done`] : [`${tag} OK done`],
   { fetch: "fetchIdentitiesViaMetadata" }), /Unreadable METADATA response/);
 });
+
+test("reports network failures as a short sentence, not the raw XPCOM error", async () => {
+  const xpcom = (name, result) => Object.assign(
+    new Error(`Component returned failure code: 0x${result.toString(16)} (${name}) [nsIScriptableInputStream.available]`),
+    { name, result });
+  const refused = new scope.imapMetadata();
+  refused.getServerAndFolder = () => ({});
+  refused.fetchLabelsViaMetadata = async () => { throw xpcom("NS_ERROR_CONNECTION_REFUSED", 0x804b000d); };
+  refused.fetchIdentitiesViaMetadata = refused.fetchLabelsViaMetadata;
+  scope.ExtensionCommon = { EventManager: class { api() { return {}; } } };
+  const { imapMetadata } = refused.getAPI({});
+  assert.equal((await imapMetadata.getLabels("account2")).error, "cannot connect to the server");
+  assert.equal((await imapMetadata.getIdentities("account2")).error, "cannot connect to the server");
+
+  assert.equal(api.readableError(xpcom("NS_ERROR_NET_TIMEOUT", 0x804b000e)), "the server did not answer in time");
+  assert.equal(api.readableError(xpcom("NS_ERROR_UNKNOWN_HOST", 0x804b001e)), "unknown server name");
+  assert.equal(api.readableError(Object.assign(new Error("Peer's certificate issuer is not recognized."), { result: 0x805a1ff3 })),
+    "the secure connection to the server failed");
+  assert.equal(api.readableError(xpcom("NS_ERROR_FAILURE", 0x80004005)), "cannot read from the server");
+  assert.equal(api.readableError(new Error("Login failed: A1 NO bad password")), "the server refused the login");
+  assert.equal(api.readableError(new Error("The server does not offer STARTTLS")), "The server does not offer STARTTLS");
+});

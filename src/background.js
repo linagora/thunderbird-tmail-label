@@ -23,8 +23,11 @@ async function syncAll() {
     try {
       await service.syncAll();
     } catch (error) {
-      if (!errors.includes(error.message)) {
-        errors.push(error.message);
+      // Labels and identities of an account usually fail the same way.
+      for (const part of error.message.split("; ")) {
+        if (!errors.includes(part)) {
+          errors.push(part);
+        }
       }
     }
   }

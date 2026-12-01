@@ -349,6 +349,8 @@ async function updateStatus() {
 function setStatus(status, text) {
   elements.syncStatus.className = `status ${status}`;
   elements.statusText.textContent = text;
+  // The text is cut to one line: the tooltip shows all of it.
+  elements.syncStatus.title = text;
 }
 
 /**

@@ -72,7 +72,7 @@ var imapMetadata = class extends ExtensionAPI {
             return { success: true, labels };
           } catch (error) {
             console.error("Twake Mail: getLabels error", error);
-            return { success: false, error: error.message || String(error), unsupported: !!error.unsupported };
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
           }
         },
 
@@ -89,7 +89,7 @@ var imapMetadata = class extends ExtensionAPI {
             return { success: true, identities };
           } catch (error) {
             console.error("Twake Mail: getIdentities error", error);
-            return { success: false, error: error.message || String(error), unsupported: !!error.unsupported };
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
           }
         },
 
@@ -139,7 +139,7 @@ var imapMetadata = class extends ExtensionAPI {
             console.error("Twake Mail: testConnection error", error);
             return {
               supported: false,
-              error: error.message || String(error),
+              error: self.readableError(error),
             };
           }
         },
@@ -585,6 +585,36 @@ var imapMetadata = class extends ExtensionAPI {
   parseCapabilities(line) {
     const match = line.match(/\[CAPABILITY ([^\]]*)\]/i) || line.match(/^\* CAPABILITY (.*)$/i);
     return match ? match[1].trim().toUpperCase().split(/\s+/) : null;
+  }
+
+  /**
+   * Short text for an error shown to the user. Network and TLS failures come
+   * as raw XPCOM errors ("Component returned failure code: 0x804b000d
+   * (NS_ERROR_CONNECTION_REFUSED) [nsIScriptableInputStream.available]"):
+   * the caller logs those, the popup gets a sentence.
+   */
+  readableError(error) {
+    const text = (error && (error.message || String(error))) || "Unknown error";
+    const name = ((error && error.name) || "").match(/^NS_ERROR_\w+$/)?.[0] ||
+      text.match(/\b(NS_ERROR_\w+)\b/)?.[1];
+    const messages = {
+      NS_ERROR_CONNECTION_REFUSED: "cannot connect to the server",
+      NS_ERROR_UNKNOWN_HOST: "unknown server name",
+      NS_ERROR_NET_TIMEOUT: "the server did not answer in time",
+      NS_ERROR_NET_INTERRUPT: "the connection to the server was lost",
+      NS_ERROR_NET_RESET: "the connection to the server was lost",
+      NS_ERROR_OFFLINE: "Thunderbird is offline",
+      NS_ERROR_PROXY_CONNECTION_REFUSED: "cannot connect to the proxy",
+    };
+    if (name && messages[name]) return messages[name];
+    // NSS and PSM errors (certificate, handshake) belong to the security module.
+    const result = error && typeof error.result === "number" ? error.result : NaN;
+    if ((result & 0xffff0000) >>> 0 === 0x805a0000 || /^(SEC|SSL)_ERROR_/.test(name || error?.name || "")) {
+      return "the secure connection to the server failed";
+    }
+    if (/^Login failed\b/.test(text)) return "the server refused the login";
+    if (name || /^Component returned failure code/.test(text)) return "cannot read from the server";
+    return text;
   }
 
   /**
