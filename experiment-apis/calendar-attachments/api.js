@@ -398,6 +398,7 @@ var calendarAttachments = class extends ExtensionAPI {
     const attachments = this.attachments(state)
       .filter(att => this.data.isBinary(att) || this.data.isWebLink(att));
     this.syncNative(state, attachments);
+    const focus = this.focusedRowControl(state);
     state.rows.replaceChildren();
     state.heading.textContent = attachments.length ? `Attachments (${attachments.length})` : "Attachments";
     state.root.hidden = !editor && attachments.length === 0;
@@ -415,7 +416,7 @@ var calendarAttachments = class extends ExtensionAPI {
     if (editor && !attachments.length) {
       state.rows.append(this.element(doc, "description", { value: "Attach a webpage or choose a file from your computer." }));
     }
-    for (const [index, attachment] of attachments.entries()) {
+    for (const attachment of attachments) {
       const row = this.element(doc, "hbox", { align: "center", style: "display: flex; align-items: center; margin: 0; padding: 0; min-height: 0;" });
       const binary = this.data.isBinary(attachment);
       const name = this.data.displayName(attachment);
@@ -450,24 +451,39 @@ var calendarAttachments = class extends ExtensionAPI {
             win.updateAttachment();
           }
           win.updateAccept();
+          // render() moves the focus from this removed button to the Remove button now in its place
           this.render(state);
-          this.focusAfterRemove(state, index);
         }, { "aria-label": `Remove ${name}`, tooltiptext: `Remove ${name}` }));
       }
       state.rows.append(row);
     }
+    this.restoreFocus(state, focus);
   }
 
   /**
-   * render() replaced the rows, so the focused Remove button left the document:
-   * keep the focus in the block, on the Remove button now at `index` (the last
-   * one when the last row was removed), or on Attach when none is left.
+   * The position of the focused control of the rows, which render() is about to
+   * replace: [row index, index in the row], or null when the focus is elsewhere.
    */
-  focusAfterRemove(state, index) {
-    const buttons = [...state.rows.children]
-      .map(row => [...row.children].find(child => child.getAttribute("label") === "Remove"))
-      .filter(Boolean);
-    (buttons[Math.min(index, buttons.length - 1)] || state.add).focus();
+  focusedRowControl(state) {
+    const active = state.doc.activeElement;
+    const row = [...state.rows.children].find(child => child.contains(active));
+    return row ? [[...state.rows.children].indexOf(row), [...row.children].findIndex(child => child.contains(active))] : null;
+  }
+
+  /**
+   * Keep the focus in the block when render() replaced the focused control: on the
+   * control at the same place (the last row when that row is gone, after a Remove),
+   * or on Attach when no row is left. The list's observer renders again after a
+   * Remove, so a focus set only by the Remove handler would be lost.
+   */
+  restoreFocus(state, focus) {
+    if (!focus) {
+      return;
+    }
+    const rows = [...state.rows.children].filter(row => row.children.length);
+    const row = rows[Math.min(focus[0], rows.length - 1)];
+    const control = row?.children[Math.min(focus[1], row.children.length - 1)];
+    (control || state.add).focus();
   }
 
   async attachFiles(state) {

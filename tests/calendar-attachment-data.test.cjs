@@ -259,7 +259,7 @@ test("a link name cannot hide or reorder the host shown before it", () => {
   assert.equal(data.displayName(webAttachment("https://example.com/f", { "X-FILENAME": "\u202E\u200B" })), "https://example.com/f");
 });
 
-test("removing an attachment keeps the focus in the block", () => {
+test("removing an attachment keeps the focus in the block, through the list observer's render", () => {
   let focused = null;
   const node = () => ({
     attributes: {}, children: [], style: {}, hidden: false,
@@ -267,6 +267,7 @@ test("removing an attachment keeps the focus in the block", () => {
     getAttribute(key) { return this.attributes[key]; },
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren() { this.children = []; },
+    contains(other) { return other === this || this.children.some(child => child.contains(other)); },
     addEventListener(type, listener) { if (type === "command") this.command = listener; },
     focus() { focused = this; },
   });
@@ -279,13 +280,21 @@ test("removing an attachment keeps the focus in the block", () => {
     updateAttachment() {},
     updateAccept() {},
   };
-  const doc = { defaultView: win, createXULElement: node, createElementNS: node, getElementById: id => elements[id] };
+  const doc = {
+    defaultView: win, createXULElement: node, createElementNS: node, getElementById: id => elements[id],
+    get activeElement() { return focused; },
+  };
   const state = { doc, editor: true, hiddenNative: new Map(), rows: node(), heading: node(), root: node(), add: node(), menus: [] };
   const remove = async name => {
     const button = state.rows.children.flatMap(row => row.children)
       .find(child => child.attributes["aria-label"] === `Remove ${name}`);
+    button.focus();
     button.command();
     await new Promise(resolve => setImmediate(resolve));
+    // The MutationObserver of the native list renders again, after the handler
+    ui.render(state);
+    // A button of rows replaced since is no longer in the document: it can not hold the focus
+    assert.ok(focused === state.add || state.rows.contains(focused));
   };
   ui.render(state);
   return (async () => {
