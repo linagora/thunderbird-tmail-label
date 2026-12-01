@@ -226,7 +226,7 @@ var imapMetadata = class extends ExtensionAPI {
     return this.fetchMetadataViaRawImap(
       server, folder,
       "/private/vendor/tmail/labels",
-      (line) => this.parseLabelsResponse(line)
+      (response) => this.parseLabelsResponse(response)
     );
   }
 
@@ -235,7 +235,7 @@ var imapMetadata = class extends ExtensionAPI {
     return this.fetchMetadataViaRawImap(
       server, folder,
       "/private/vendor/tmail/identities",
-      (line) => this.parseIdentitiesResponse(line)
+      (response) => this.parseIdentitiesResponse(response)
     );
   }
 
@@ -392,10 +392,11 @@ var imapMetadata = class extends ExtensionAPI {
             if (available > 0) {
               responseBuffer += scriptStream.read(available);
 
-              const lines = responseBuffer.split("\r\n");
-              responseBuffer = lines.pop() || "";
-
-              for (const line of lines) {
+              // A response ends with a CRLF that does not announce a
+              // literal: "{n}" CRLF is followed by n bytes of the same response.
+              for (let end; (end = this.responseEnd(responseBuffer)) >= 0;) {
+                const line = responseBuffer.slice(0, end - 2);
+                responseBuffer = responseBuffer.slice(end);
                 if (!line) continue;
                 if (trace) {
                   console.log("Twake Mail: Received:", line);
@@ -647,50 +648,116 @@ var imapMetadata = class extends ExtensionAPI {
     return null;
   }
 
-  parseLabelsResponse(line) {
-    const labels = new Map();
-    const match = line.match(/\* METADATA "[^"]*" \((.+)\)/);
-    if (!match) return [];
-    const entriesStr = match[1];
-    const regex = /\/private\/vendor\/tmail\/labels\/([^/]+)\/(\w+)\s+"((?:[^"\\]|\\.)*)"/g;
-    let m;
-    while ((m = regex.exec(entriesStr)) !== null) {
-      const labelId = m[1];
-      const property = m[2];
-      const value = m[3].replace(/\\(.)/g, "$1");
-      if (!labels.has(labelId)) labels.set(labelId, { id: labelId });
-      const label = labels.get(labelId);
-      if (property === "keyword") label.keyword = value;
-      else if (property === "displayname") label.displayName = value;
-      else if (property === "color") label.color = value;
+  /**
+   * Length of the first complete response in `buffer` (bytes, one character
+   * each), CRLF included; -1 until it has fully arrived. A line ending with a
+   * literal announcement "{n}" or "{n+}" goes on after the n bytes that follow.
+   */
+  responseEnd(buffer) {
+    let from = 0;
+    for (;;) {
+      const end = buffer.indexOf("\r\n", from);
+      if (end < 0) return -1;
+      const literal = /\{(\d+)\+?\}$/.exec(buffer.slice(from, end));
+      if (!literal) return end + 2;
+      from = end + 2 + Number(literal[1]);
+      if (from > buffer.length) return -1;
     }
-    return Array.from(labels.values()).filter((l) => l.keyword && l.displayName);
   }
 
-  parseIdentitiesResponse(line) {
-    const identities = new Map();
-    const match = line.match(/\* METADATA "[^"]*" \((.+)\)/);
-    if (!match) return [];
-    const entriesStr = match[1];
-    const regex = /\/private\/vendor\/tmail\/identities\/([^/]+)\/(\w+)\s+"((?:[^"\\]|\\.)*)"/g;
-    let m;
-    while ((m = regex.exec(entriesStr)) !== null) {
-      const hash = m[1];
-      const property = m[2];
-      const value = m[3].replace(/\\(.)/g, "$1");
-      if (!identities.has(hash)) identities.set(hash, { hash });
-      const identity = identities.get(hash);
-      if (property === "id") identity.id = value;
-      else if (property === "displayname") identity.displayName = value;
-      else if (property === "sortorder") identity.sortOrder = parseInt(value, 10) || 0;
-      else if (property === "email") identity.email = value;
-      else if (property === "html") identity.htmlSignature = value;
-      else if (property === "text") identity.textSignature = value;
-      else if (property === "maydelete") identity.mayDelete = value === "true";
-      else if (property === "replyto") identity.replyTo = value;
-      else if (property === "bcc") identity.bcc = value;
+  /**
+   * Entries of a "* METADATA mailbox (entry value ...)" response (RFC 5464),
+   * as [lower-cased entry name, value] pairs. Names and values may be atoms,
+   * quoted strings or literals; values may also be NIL (null). Values are
+   * decoded from UTF-8. An unsolicited response, which lists entry names
+   * without values, has none. Throws on a malformed response, so that a
+   * misread is reported instead of being taken as an empty list.
+   */
+  parseMetadata(response) {
+    const malformed = () => new Error("Unreadable METADATA response");
+    let pos = 0;
+    const take = (regex) => {
+      regex.lastIndex = pos;
+      const match = regex.exec(response);
+      if (match) pos = regex.lastIndex;
+      return match;
+    };
+    const string = () => {
+      take(/ */y);
+      let match = take(/"((?:[^"\\\r\n]|\\.)*)"/y);
+      if (match) return match[1].replace(/\\(.)/g, "$1");
+      match = take(/\{(\d+)\+?\}\r\n/y);
+      if (match) {
+        const value = response.substr(pos, Number(match[1]));
+        pos += value.length;
+        return value;
+      }
+      match = take(/[^\s()"{}]+/y);
+      if (match) return match[0].toUpperCase() === "NIL" ? null : match[0];
+      throw malformed();
+    };
+    const utf8 = (bytes) => {
+      try {
+        return decodeURIComponent(escape(bytes));
+      } catch (e) {
+        return bytes;
+      }
+    };
+
+    if (!take(/\* METADATA /iy)) throw malformed();
+    string(); // mailbox
+    if (!take(/ *\(/y)) return [];
+    const entries = [];
+    for (;;) {
+      take(/ */y);
+      if (take(/\)/y)) break;
+      const name = string();
+      const value = string();
+      if (name === null) throw malformed();
+      entries.push([name.toLowerCase(), value === null ? null : utf8(value)]);
     }
-    return Array.from(identities.values()).filter((i) => i.id && i.email);
+    return entries;
+  }
+
+  /**
+   * Values under `prefix`, by item: { itemId: { property: value } }.
+   */
+  metadataItems(response, prefix) {
+    const items = new Map();
+    for (const [name, value] of this.parseMetadata(response)) {
+      if (value === null || !name.startsWith(prefix)) continue;
+      const [id, property, ...rest] = name.slice(prefix.length).split("/");
+      if (!id || !property || rest.length) continue;
+      if (!items.has(id)) items.set(id, {});
+      items.get(id)[property] = value;
+    }
+    return items;
+  }
+
+  parseLabelsResponse(response) {
+    const labels = [];
+    for (const [id, p] of this.metadataItems(response, "/private/vendor/tmail/labels/")) {
+      const label = { id, keyword: p.keyword, displayName: p.displayname };
+      if (p.color !== undefined) label.color = p.color;
+      if (label.keyword && label.displayName) labels.push(label);
+    }
+    return labels;
+  }
+
+  parseIdentitiesResponse(response) {
+    const identities = [];
+    for (const [hash, p] of this.metadataItems(response, "/private/vendor/tmail/identities/")) {
+      const identity = { hash, id: p.id, email: p.email };
+      if (p.displayname !== undefined) identity.displayName = p.displayname;
+      if (p.sortorder !== undefined) identity.sortOrder = parseInt(p.sortorder, 10) || 0;
+      if (p.html !== undefined) identity.htmlSignature = p.html;
+      if (p.text !== undefined) identity.textSignature = p.text;
+      if (p.maydelete !== undefined) identity.mayDelete = p.maydelete === "true";
+      if (p.replyto !== undefined) identity.replyTo = p.replyto;
+      if (p.bcc !== undefined) identity.bcc = p.bcc;
+      if (identity.id && identity.email) identities.push(identity);
+    }
+    return identities;
   }
 
 };
