@@ -93,16 +93,17 @@ const LabelSyncService = {
   _setupTagListeners() {
     if (browser.messages.tags.onDeleted) {
       browser.messages.tags.onDeleted.addListener((key) => {
-        // Remove the local mapping entry so it gets re-created on next sync
+        // Remove the local mapping entries so they get re-created on next sync
+        let changed = false;
         for (const [, labels] of this._labelMap) {
           for (const [labelId, mapping] of labels) {
             if (mapping.tbTagKey === key) {
               labels.delete(labelId);
-              this._saveState();
-              return;
+              changed = true;
             }
           }
         }
+        if (changed) this._saveState();
       });
     }
   },
@@ -180,7 +181,6 @@ const LabelSyncService = {
     // Get current Thunderbird tags
     const tbTags = await browser.messages.tags.list();
     const tbTagsByKey = new Map(tbTags.map((t) => [t.key, t]));
-    const tbTagsByName = new Map(tbTags.map((t) => [t.tag.toLowerCase(), t]));
 
     // Get or create label map for this account
     if (!this._labelMap.has(accountId)) {
@@ -194,7 +194,7 @@ const LabelSyncService = {
         label,
         accountLabels,
         tbTagsByKey,
-        tbTagsByName
+        tbTags
       );
     }
 
@@ -202,13 +202,15 @@ const LabelSyncService = {
     const serverLabelIds = new Set(serverLabels.map((l) => l.id));
     for (const [labelId, mapping] of accountLabels) {
       if (!serverLabelIds.has(labelId)) {
+        accountLabels.delete(labelId);
+        // Another account may still use the same keyword for one of its labels.
+        if (this._ownedTagKeys().has(mapping.tbTagKey)) continue;
         try {
           await browser.messages.tags.delete(mapping.tbTagKey);
           console.log("Twake Mail: Removed deleted label", labelId);
         } catch (error) {
           console.warn("Twake Mail: Failed to delete orphaned tag", error);
         }
-        accountLabels.delete(labelId);
       }
     }
 
@@ -216,102 +218,75 @@ const LabelSyncService = {
   },
 
   /**
+   * Keys of the tags that belong to an account's label, other than the given
+   * account's own mapping of `exceptLabelId`.
+   */
+  _ownedTagKeys(exceptAccountId, exceptLabelId) {
+    const keys = new Set();
+    for (const [accountId, labels] of this._labelMap) {
+      for (const [labelId, mapping] of labels) {
+        if (accountId === exceptAccountId && labelId === exceptLabelId) continue;
+        keys.add(mapping.tbTagKey);
+      }
+    }
+    return keys;
+  },
+
+  /**
    * Sync a single Twake Mail label to Thunderbird.
    * The keyword is the IMAP flag Twake Mail sets on messages — it must be
    * used as the TB tag key so the two sides share the same IMAP keyword.
+   * Thunderbird tags are global: same-named labels of different accounts have
+   * different keywords, so each gets its own tag under the same name.
    */
-  async _syncLabelToThunderbird(accountId, label, accountLabels, tbTagsByKey, tbTagsByName) {
+  async _syncLabelToThunderbird(accountId, label, accountLabels, tbTagsByKey, tbTags) {
     console.log("Twake Mail: Syncing label", label.id, label.displayName);
 
     // The keyword is the shared IMAP keyword; use it verbatim as the TB tag key.
     const tbTagKey = label.keyword.toLowerCase();
+    const existingTag = tbTagsByKey.get(tbTagKey);
 
-    // Check if we already have a mapping for this label
-    const existingMapping = accountLabels.get(label.id);
-
-    if (existingMapping && existingMapping.tbTagKey === tbTagKey) {
-      // Update existing tag if needed
-      const existingTag = tbTagsByKey.get(tbTagKey);
-      if (existingTag) {
-        let needsUpdate = false;
-        const updates = {};
-
-        if (existingTag.tag !== label.displayName) {
-          updates.tag = label.displayName;
-          needsUpdate = true;
+    if (!existingTag) {
+      // A same-named tag that no account's label owns is a leftover of an
+      // older sync (e.g. one using $label1-5). The tags of the other accounts'
+      // labels are theirs, and must be kept.
+      const owned = this._ownedTagKeys(accountId, label.id);
+      const name = label.displayName.toLowerCase();
+      for (const tag of tbTags) {
+        if (tag.key === tbTagKey || owned.has(tag.key) || !tbTagsByKey.has(tag.key) || tag.tag.toLowerCase() !== name) {
+          continue;
         }
-
-        if (label.color && existingTag.color !== label.color.toUpperCase()) {
-          updates.color = label.color;
-          needsUpdate = true;
-        }
-
-        if (needsUpdate) {
-          try {
-            await browser.messages.tags.update(tbTagKey, updates);
-            console.log("Twake Mail: Updated tag", tbTagKey, updates);
-          } catch (e) {
-            console.warn("Twake Mail: Could not update tag", e);
-          }
-        }
-      }
-
-      existingMapping.tmailLabel = label;
-      return;
-    }
-
-    // Check if the tag exists
-    let existingTag = tbTagsByKey.get(tbTagKey);
-    const color = label.color || this._getNextColor();
-
-    if (existingTag) {
-      // Tag exists, update it with TMail label info
-      try {
-        await browser.messages.tags.update(tbTagKey, {
-          tag: label.displayName,
-          color: color,
-        });
-        console.log("Twake Mail: Updated existing tag", tbTagKey, "to", label.displayName);
-      } catch (e) {
-        console.warn("Twake Mail: Could not update tag", tbTagKey, e);
-      }
-
-      accountLabels.set(label.id, {
-        tmailLabel: label,
-        tbTagKey: tbTagKey,
-      });
-    } else {
-      // If a tag with the same display name already exists under a different key
-      // (e.g. left over from a previous sync using $label1-5), remove it first.
-      const conflicting = tbTagsByName.get(label.displayName.toLowerCase());
-      if (conflicting && conflicting.key !== tbTagKey) {
         try {
-          await browser.messages.tags.delete(conflicting.key);
-          tbTagsByKey.delete(conflicting.key);
-          console.log("Twake Mail: Removed stale tag", conflicting.key, "for", label.displayName);
+          await browser.messages.tags.delete(tag.key);
+          tbTagsByKey.delete(tag.key);
+          console.log("Twake Mail: Removed stale tag", tag.key, "for", label.displayName);
         } catch (e) {
-          console.warn("Twake Mail: Could not remove stale tag", conflicting.key, e);
+          console.warn("Twake Mail: Could not remove stale tag", tag.key, e);
         }
       }
+    }
 
-      // Create new tag
+    const needsUpdate =
+      !existingTag ||
+      existingTag.tag !== label.displayName ||
+      (label.color && existingTag.color !== label.color.toUpperCase());
+    if (needsUpdate) {
+      // Keep the colour of an existing tag unless the label sets one.
+      const color = label.color || (existingTag ? undefined : this._getNextColor());
       try {
-        const newKey = await browser.messages.tags.create(
+        await browser.imapMetadata.putTag(tbTagKey, label.displayName, color);
+        console.log(
+          existingTag ? "Twake Mail: Updated tag" : "Twake Mail: Created tag",
           tbTagKey,
-          label.displayName,
-          color
+          label.displayName
         );
-
-        accountLabels.set(label.id, {
-          tmailLabel: label,
-          tbTagKey: newKey,
-        });
-
-        console.log("Twake Mail: Created tag", newKey, label.displayName);
       } catch (error) {
-        console.error("Twake Mail: Failed to create tag", tbTagKey, error);
+        console.error("Twake Mail: Failed to write tag", tbTagKey, error);
+        return;
       }
     }
+
+    accountLabels.set(label.id, { tmailLabel: label, tbTagKey });
   },
 
   /**
