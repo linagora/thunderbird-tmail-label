@@ -101,10 +101,16 @@ const IdentitySyncService = {
       Array.from(accountMap.values()).map((e) => e.tbIdentityId)
     );
 
+    const failures = [];
     for (const serverIdentity of serverIdentities) {
-      await this._syncIdentity(
-        accountId, serverIdentity, accountMap, tbById, tbIdentities, mappedTbIds
-      );
+      try {
+        await this._syncIdentity(
+          accountId, serverIdentity, accountMap, tbById, tbIdentities, mappedTbIds
+        );
+      } catch (error) {
+        console.warn("Twake Mail: Could not apply identity", serverIdentity.displayName, error);
+        failures.push(`${serverIdentity.displayName || serverIdentity.email}: ${error.message}`);
+      }
     }
 
     // Remove TB identities whose server counterpart no longer exists
@@ -122,6 +128,9 @@ const IdentitySyncService = {
     }
 
     await this._saveState();
+    if (failures.length) {
+      throw new Error(`Could not apply identities (${failures.join("; ")})`);
+    }
   },
 
   async _syncIdentity(accountId, serverIdentity, accountMap, tbById, tbIdentities, mappedTbIds) {
@@ -130,13 +139,13 @@ const IdentitySyncService = {
 
     if (existing && tbById.has(existing.tbIdentityId)) {
       // Known mapping → update
-      try {
-        await browser.identities.update(existing.tbIdentityId, details);
-        existing.serverIdentity = serverIdentity;
-        console.log("Twake Mail: Updated identity", existing.tbIdentityId, serverIdentity.displayName);
-      } catch (e) {
-        console.warn("Twake Mail: Could not update identity", existing.tbIdentityId, e);
+      await browser.identities.update(existing.tbIdentityId, details);
+      // Clear a bcc the server no longer has
+      if (serverIdentity.bcc || existing.serverIdentity?.bcc) {
+        await browser.imapMetadata.setIdentityBcc(existing.tbIdentityId, serverIdentity.bcc || "");
       }
+      existing.serverIdentity = serverIdentity;
+      console.log("Twake Mail: Updated identity", existing.tbIdentityId, serverIdentity.displayName);
       return;
     }
 
@@ -144,33 +153,23 @@ const IdentitySyncService = {
     const matchByEmail = tbIdentities.find(
       (i) => i.email === serverIdentity.email && !mappedTbIds.has(i.id)
     );
+    let tbIdentityId;
     if (matchByEmail) {
-      try {
-        await browser.identities.update(matchByEmail.id, details);
-        accountMap.set(serverIdentity.id, {
-          serverIdentity,
-          tbIdentityId: matchByEmail.id,
-        });
-        mappedTbIds.add(matchByEmail.id);
-        console.log("Twake Mail: Matched identity by email", matchByEmail.id, serverIdentity.displayName);
-      } catch (e) {
-        console.warn("Twake Mail: Could not update matched identity", matchByEmail.id, e);
-      }
-      return;
+      await browser.identities.update(matchByEmail.id, details);
+      tbIdentityId = matchByEmail.id;
+    } else {
+      // Create a new TB identity
+      tbIdentityId = (await browser.identities.create(accountId, details)).id;
     }
-
-    // Create new TB identity
-    try {
-      const created = await browser.identities.create(accountId, details);
-      accountMap.set(serverIdentity.id, {
-        serverIdentity,
-        tbIdentityId: created.id,
-      });
-      mappedTbIds.add(created.id);
-      console.log("Twake Mail: Created identity", created.id, serverIdentity.displayName);
-    } catch (e) {
-      console.error("Twake Mail: Could not create identity", serverIdentity.displayName, e);
+    mappedTbIds.add(tbIdentityId);
+    // Map it before the bcc: a failed bcc must not create a second identity at the next sync,
+    // which retries it on the known mapping
+    accountMap.set(serverIdentity.id, { serverIdentity, tbIdentityId });
+    if (serverIdentity.bcc) {
+      await browser.imapMetadata.setIdentityBcc(tbIdentityId, serverIdentity.bcc);
     }
+    console.log(matchByEmail ? "Twake Mail: Matched identity by email" : "Twake Mail: Created identity",
+      tbIdentityId, serverIdentity.displayName);
   },
 
   _buildDetails(serverIdentity) {
@@ -188,7 +187,7 @@ const IdentitySyncService = {
       details.signatureIsPlainText = true;
     }
     if (serverIdentity.replyTo) details.replyTo = serverIdentity.replyTo;
-    if (serverIdentity.bcc) details.bcc = serverIdentity.bcc;
+    // The identities API has no bcc (it rejects the whole call): see imapMetadata.setIdentityBcc
     return details;
   },
 

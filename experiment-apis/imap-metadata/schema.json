@@ -96,6 +96,16 @@
     ],
     "functions": [
       {
+        "name": "setIdentityBcc",
+        "type": "function",
+        "description": "Set the Bcc of a Thunderbird identity, which the identities API does not have. An empty bcc turns the automatic Bcc off.",
+        "async": true,
+        "parameters": [
+          { "name": "identityId", "type": "string", "description": "The Thunderbird identity ID" },
+          { "name": "bcc", "type": "string", "description": "The Bcc addresses, comma separated" }
+        ]
+      },
+      {
         "name": "getLabels",
         "type": "function",
         "description": "Fetch TMail labels from IMAP METADATA for a specific account/folder",
