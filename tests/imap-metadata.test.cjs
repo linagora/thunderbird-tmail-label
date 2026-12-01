@@ -49,7 +49,7 @@ test("reports a failed metadata read instead of an empty list", async () => {
 // `options.writes` collects the commands the client sent (literals joined),
 // with whether TLS was on. Like a real non-blocking socket, write() takes at
 // most 5 bytes, and throws "would block" right after the TLS switch.
-function fakeImap(greeting, answer, { trace = false, writes = [], ...account } = {}) {
+function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetchLabelsViaMetadata", chunk = Infinity, ...account } = {}) {
   let buffer = `${greeting}\r\n`;
   let tls = false;
   let blockOnce = false;
@@ -110,11 +110,12 @@ function fakeImap(greeting, answer, { trace = false, writes = [], ...account } =
     "@mozilla.org/scriptableinputstream;1": {
       createInstance: () => ({
         init() {},
-        available: () => buffer.length,
+        available: () => Math.min(buffer.length, chunk),
         read(count) {
-          const chunk = buffer.slice(0, count);
+          count = Math.min(count, chunk);
+          const bytes = buffer.slice(0, count);
           buffer = buffer.slice(count);
-          return chunk;
+          return bytes;
         },
       }),
     },
@@ -130,7 +131,7 @@ function fakeImap(greeting, answer, { trace = false, writes = [], ...account } =
     prefs: { getBoolPref: (name, fallback) => name === "extensions.twake-mail.imap-trace" ? trace : fallback },
   };
   const server = { key: "server1", hostname: "imap.example.com", port: 143, username: "alice", password: "s3cret-pw", socketType: 0, ...account };
-  return api.fetchLabelsViaMetadata(server, null);
+  return api[fetch](server, null);
 }
 
 const LABEL = '* METADATA "INBOX" (/private/vendor/tmail/labels/l1/keyword "kw1" /private/vendor/tmail/labels/l1/displayname "Work")';
@@ -267,4 +268,58 @@ test("reads a pre-authenticated connection, except when it must use STARTTLS", a
   assert.equal(writes.some(write => write.command.includes("LOGIN")), false);
   const error = await fakeImap("* PREAUTH IMAP4rev1 ready", twakeMail, { socketType: 2 }).catch(e => e);
   assert.match(error.message, /pre-authenticated/);
+});
+
+// Bytes as the socket delivers them: one character per byte.
+const bytes = text => unescape(encodeURIComponent(text));
+const P = "/private/vendor/tmail/identities/6bd2d06a";
+// The reply of tmail-backend for an identity with a multi-line text signature.
+const IDENTITY = [
+  `* METADATA "INBOX" (${P}/id "aa0f4b58-56f8-43a5-9dd9-39d4b55a2dcc" ${P}/sortorder "100" ${P}/displayname "Alice (Linagora)" ${P}/html "<p>--<br><b>Alice</b><br><span style=\\"color:#1e88e5\\">Linagora</span>, Paris</p>" ${P}/text {24}\r\n--\nAlice\nLinagora, Paris ${P}/maydelete "true" ${P}/email "alice@open-paas.org" ${P}/replyto "<alice+work@open-paas.org>" ${P}/bcc "<alice@open-paas.org>")`,
+];
+
+test("reads an identity whose signature the server sends as a literal, even split across reads", async () => {
+  for (const chunk of [Infinity, 7]) {
+    const identities = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", (tag, command) =>
+      command.startsWith("GETMETADATA") ? [...IDENTITY, `${tag} OK done`] : [`${tag} OK done`],
+    { fetch: "fetchIdentitiesViaMetadata", chunk });
+    assert.equal(JSON.stringify(identities), JSON.stringify([{
+      hash: "6bd2d06a",
+      id: "aa0f4b58-56f8-43a5-9dd9-39d4b55a2dcc",
+      email: "alice@open-paas.org",
+      displayName: "Alice (Linagora)",
+      sortOrder: 100,
+      htmlSignature: '<p>--<br><b>Alice</b><br><span style="color:#1e88e5">Linagora</span>, Paris</p>',
+      textSignature: "--\nAlice\nLinagora, Paris",
+      mayDelete: true,
+      replyTo: "<alice+work@open-paas.org>",
+      bcc: "<alice@open-paas.org>",
+    }]));
+  }
+});
+
+test("waits for the whole literal before handling a response", () => {
+  const response = "* METADATA INBOX (/a {5}\r\nab\r\nc /b \"x\")\r\nA2 OK done\r\n";
+  assert.equal(api.responseEnd(response.slice(0, 20)), -1);
+  assert.equal(api.responseEnd(response.slice(0, 30)), -1);
+  assert.equal(api.responseEnd(response), response.indexOf("A2"));
+  assert.equal(api.responseEnd("A2 OK done\r\n"), 12);
+});
+
+test("decodes UTF-8 values, quoted or literal, and skips NIL ones", () => {
+  const label = bytes("Équipe RH");
+  const labels = api.parseLabelsResponse(bytes(`* METADATA "INBOX" (/private/vendor/tmail/labels/l1/keyword "kw1" `) +
+    `/private/vendor/tmail/labels/l1/displayname {${label.length}}\r\n${label} ` +
+    bytes(`/private/vendor/tmail/labels/l1/color NIL /private/vendor/tmail/labels/l2/keyword "kw2" /private/vendor/tmail/labels/l2/displayname "Réunion")`));
+  assert.equal(JSON.stringify(labels), JSON.stringify([
+    { id: "l1", keyword: "kw1", displayName: "Équipe RH" },
+    { id: "l2", keyword: "kw2", displayName: "Réunion" },
+  ]));
+});
+
+test("reports a malformed METADATA response instead of an empty list", async () => {
+  assert.throws(() => api.parseIdentitiesResponse(`* METADATA "INBOX" (${P}/id "unterminated)`), /Unreadable METADATA response/);
+  await assert.rejects(fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", (tag, command) =>
+    command.startsWith("GETMETADATA") ? [`* METADATA "INBOX" (${P}/id {bad})`, `${tag} OK done`] : [`${tag} OK done`],
+  { fetch: "fetchIdentitiesViaMetadata" }), /Unreadable METADATA response/);
 });
