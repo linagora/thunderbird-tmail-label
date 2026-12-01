@@ -32,6 +32,8 @@ h1 {
   font-size: 16px;
   font-weight: 600;
   color: #1a1a1a;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 h2 {
@@ -50,9 +52,18 @@ h2 {
   gap: 6px;
   font-size: 11px;
   color: #666;
+  min-width: 0;
+  margin-left: 12px;
+}
+
+#status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-icon {
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;
