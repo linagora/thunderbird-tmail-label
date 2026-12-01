@@ -415,7 +415,7 @@ var calendarAttachments = class extends ExtensionAPI {
     if (editor && !attachments.length) {
       state.rows.append(this.element(doc, "description", { value: "Attach a webpage or choose a file from your computer." }));
     }
-    for (const attachment of attachments) {
+    for (const [index, attachment] of attachments.entries()) {
       const row = this.element(doc, "hbox", { align: "center", style: "display: flex; align-items: center; margin: 0; padding: 0; min-height: 0;" });
       const binary = this.data.isBinary(attachment);
       const name = this.data.displayName(attachment);
@@ -451,10 +451,23 @@ var calendarAttachments = class extends ExtensionAPI {
           }
           win.updateAccept();
           this.render(state);
+          this.focusAfterRemove(state, index);
         }, { "aria-label": `Remove ${name}`, tooltiptext: `Remove ${name}` }));
       }
       state.rows.append(row);
     }
+  }
+
+  /**
+   * render() replaced the rows, so the focused Remove button left the document:
+   * keep the focus in the block, on the Remove button now at `index` (the last
+   * one when the last row was removed), or on Attach when none is left.
+   */
+  focusAfterRemove(state, index) {
+    const buttons = [...state.rows.children]
+      .map(row => [...row.children].find(child => child.getAttribute("label") === "Remove"))
+      .filter(Boolean);
+    (buttons[Math.min(index, buttons.length - 1)] || state.add).focus();
   }
 
   async attachFiles(state) {

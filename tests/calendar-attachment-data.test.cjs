@@ -258,3 +258,42 @@ test("a link name cannot hide or reorder the host shown before it", () => {
   assert.equal(long.length, "evil.example — ".length + 100);
   assert.equal(data.displayName(webAttachment("https://example.com/f", { "X-FILENAME": "\u202E\u200B" })), "https://example.com/f");
 });
+
+test("removing an attachment keeps the focus in the block", () => {
+  let focused = null;
+  const node = () => ({
+    attributes: {}, children: [], style: {}, hidden: false,
+    setAttribute(key, value) { this.attributes[key] = value; },
+    getAttribute(key) { return this.attributes[key]; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren() { this.children = []; },
+    addEventListener(type, listener) { if (type === "command") this.command = listener; },
+    focus() { focused = this; },
+  });
+  const elements = { "attachment-link": node(), "event-grid-tab-attachments": node() };
+  const win = {
+    gAttachMap: Object.fromEntries(["one", "two", "three"]
+      .map(name => [name, { ...webAttachment(`https://example.com/${name}`), hashId: name }])),
+    attachmentTabLabel: "Attachments:",
+    calendarItem: { calendar: { readOnly: false } },
+    updateAttachment() {},
+    updateAccept() {},
+  };
+  const doc = { defaultView: win, createXULElement: node, createElementNS: node, getElementById: id => elements[id] };
+  const state = { doc, editor: true, hiddenNative: new Map(), rows: node(), heading: node(), root: node(), add: node(), menus: [] };
+  const remove = async name => {
+    const button = state.rows.children.flatMap(row => row.children)
+      .find(child => child.attributes["aria-label"] === `Remove ${name}`);
+    button.command();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  ui.render(state);
+  return (async () => {
+    await remove("https://example.com/two");
+    assert.equal(focused.attributes["aria-label"], "Remove https://example.com/three");
+    await remove("https://example.com/three");
+    assert.equal(focused.attributes["aria-label"], "Remove https://example.com/one");
+    await remove("https://example.com/one");
+    assert.equal(focused, state.add);
+  })();
+});
