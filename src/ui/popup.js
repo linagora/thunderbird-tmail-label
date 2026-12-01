@@ -41,10 +41,8 @@ async function init() {
   // Localize UI
   localizeUI();
 
-  // Load data
-  await loadAccounts();
-  await loadSettings();
-  await updateStatus();
+  // Load data: the status first, the placeholder must not stay up while the accounts load
+  await Promise.all([updateStatus(), loadAccounts(), loadSettings()]);
 }
 
 /**
