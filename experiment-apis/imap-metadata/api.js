@@ -1,4 +1,4 @@
-/* global ExtensionAPI, ExtensionCommon, Services, Cc, Ci, ChromeUtils */
+/* global ExtensionAPI, ExtensionCommon, Services, Cc, Ci, ChromeUtils, Components */
 
 "use strict";
 
@@ -279,10 +279,12 @@ var imapMetadata = class extends ExtensionAPI {
       throw this.unsupported("No saved IMAP password for this account");
     }
     const loginParts = this.loginParts(username, password);
+    const proxyInfo = await this.resolveProxy(host, port);
 
     return new Promise((resolve, reject) => {
       try {
-        console.log(`Twake Mail: Connecting to ${host}:${port} (SSL: ${useSSL}, STARTTLS: ${startTLS})`);
+        console.log(`Twake Mail: Connecting to ${host}:${port} (SSL: ${useSSL}, STARTTLS: ${startTLS}` +
+          `${proxyInfo ? `, proxy: ${proxyInfo.type}` : ""})`);
 
         const transportService = Cc[
           "@mozilla.org/network/socket-transport-service;1"
@@ -294,7 +296,7 @@ var imapMetadata = class extends ExtensionAPI {
           socketTypes,
           host,
           port,
-          null,
+          proxyInfo,
           null
         );
 
@@ -556,6 +558,39 @@ var imapMetadata = class extends ExtensionAPI {
       startTLS: server.socketType === types.alwaysSTARTTLS ||
         server.socketType === (types.trySTARTTLS ?? 1),
     };
+  }
+
+  /**
+   * Proxy the raw connection must go through, as Thunderbird's own IMAP
+   * connection does: the socket transport service does not look at the proxy
+   * settings, its caller resolves them. null when the connection is direct.
+   * A SOCKS proxy is the only kind a raw TCP connection can go through: with
+   * any other the sync fails rather than connect directly, and so does a
+   * failed resolution.
+   */
+  async resolveProxy(host, port) {
+    const proxyService = Cc["@mozilla.org/network/protocol-proxy-service;1"]
+      .getService(Ci.nsIProtocolProxyService);
+    const uri = Services.io.newURI(`imap://${host.includes(":") ? `[${host}]` : host}:${port}`);
+    const proxyInfo = await new Promise((resolve, reject) => {
+      proxyService.asyncResolve(uri, 0, {
+        QueryInterface: ChromeUtils.generateQI(["nsIProtocolProxyCallback"]),
+        onProxyAvailable(request, channel, info, status) {
+          if (Components.isSuccessCode(status)) {
+            resolve(info);
+          } else {
+            reject(Components.Exception("Cannot resolve the proxy for the IMAP server", status));
+          }
+        },
+      });
+    });
+    if (!proxyInfo || proxyInfo.type === "direct") {
+      return null;
+    }
+    if (!/^socks/.test(proxyInfo.type)) {
+      throw new Error(`The ${proxyInfo.type} proxy set in Thunderbird cannot carry the IMAP connection`);
+    }
+    return proxyInfo;
   }
 
   /**
