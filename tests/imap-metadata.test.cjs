@@ -49,7 +49,10 @@ test("reports a failed metadata read instead of an empty list", async () => {
 // `options.writes` collects the commands the client sent (literals joined),
 // with whether TLS was on. Like a real non-blocking socket, write() takes at
 // most 5 bytes, and throws "would block" right after the TLS switch.
-function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetchLabelsViaMetadata", chunk = Infinity, ...account } = {}) {
+// `proxy` is the nsIProxyInfo the proxy service resolves (null: direct),
+// `proxyStatus` its result code; the proxy given to createTransport and the
+// URI asked for are recorded in `writes`.
+function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetchLabelsViaMetadata", chunk = Infinity, proxy = null, proxyStatus = 0, ...account } = {}) {
   let buffer = `${greeting}\r\n`;
   let tls = false;
   let blockOnce = false;
@@ -105,7 +108,21 @@ function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetch
   };
   scope.Cc = {
     "@mozilla.org/network/socket-transport-service;1": {
-      getService: () => ({ createTransport: types => { writes.socketTypes = types; return transport; } }),
+      getService: () => ({
+        createTransport: (types, host, port, proxyInfo) => {
+          writes.socketTypes = types;
+          writes.proxyInfo = proxyInfo;
+          return transport;
+        },
+      }),
+    },
+    "@mozilla.org/network/protocol-proxy-service;1": {
+      getService: () => ({
+        asyncResolve(uri, flags, callback) {
+          writes.proxyUri = uri.spec;
+          setImmediate(() => callback.onProxyAvailable(null, uri, proxy, proxyStatus));
+        },
+      }),
     },
     "@mozilla.org/scriptableinputstream;1": {
       createInstance: () => ({
@@ -121,12 +138,18 @@ function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetch
     },
   };
   scope.Ci = {
-    nsISocketTransportService: {}, nsIScriptableInputStream: {}, nsITLSSocketControl: {},
+    nsISocketTransportService: {}, nsIScriptableInputStream: {}, nsITLSSocketControl: {}, nsIProtocolProxyService: {},
     nsMsgSocketType: { plain: 0, trySTARTTLS: 1, alwaysSTARTTLS: 2, SSL: 3 },
     nsMsgAuthMethod: { none: 1, old: 2, passwordCleartext: 3, passwordEncrypted: 4, GSSAPI: 5, NTLM: 6, External: 7, secure: 8, anything: 9, OAuth: 10 },
     nsISocketTransport: { TIMEOUT_CONNECT: 0, TIMEOUT_READ_WRITE: 1 }, nsIThread: { DISPATCH_NORMAL: 0 },
   };
+  scope.ChromeUtils = { generateQI: () => () => {} };
+  scope.Components = {
+    isSuccessCode: status => status >= 0,
+    Exception: (message, result) => Object.assign(new Error(message), { result }),
+  };
   scope.Services = {
+    io: { newURI: spec => ({ spec }) },
     tm: { currentThread: { dispatch: runnable => setImmediate(() => runnable.run()) } },
     prefs: { getBoolPref: (name, fallback) => name === "extensions.twake-mail.imap-trace" ? trace : fallback },
   };
@@ -361,4 +384,41 @@ test("enables UTF8=ACCEPT before GETMETADATA when the server offers it", async (
   const writes = [];
   await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE] ready", server("OK"), { writes });
   assert.deepEqual(writes.map(write => write.command.split(" ")[1]), ["LOGIN", "GETMETADATA", "LOGOUT"]);
+});
+
+test("opens the raw connection directly when Thunderbird uses no proxy", async () => {
+  for (const proxy of [null, { type: "direct" }]) {
+    const writes = [];
+    await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", tag => [`${tag} OK done`], { writes, proxy });
+    assert.equal(writes.proxyUri, "imap://imap.example.com:143");
+    assert.equal(writes.proxyInfo, null);
+  }
+});
+
+test("opens the raw connection through the SOCKS proxy set in Thunderbird", async () => {
+  for (const type of ["socks", "socks4"]) {
+    const proxy = { type, host: "127.0.0.1", port: 9050 };
+    const writes = [];
+    const labels = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", (tag, command) =>
+      command.startsWith("GETMETADATA") ? [LABEL, `${tag} OK done`] : [`${tag} OK done`], { writes, proxy });
+    assert.equal(writes.proxyInfo, proxy);
+    assert.equal(labels.length, 1);
+  }
+});
+
+test("fails rather than connect directly when the proxy cannot carry IMAP or cannot be resolved", async () => {
+  for (const type of ["http", "https", "unknown"]) {
+    const writes = [];
+    await assert.rejects(
+      fakeImap("* OK ready", tag => [`${tag} OK done`], { writes, proxy: { type, host: "proxy", port: 3128 } }),
+      new RegExp(`The ${type} proxy set in Thunderbird cannot carry the IMAP connection`)
+    );
+    assert.equal(writes.socketTypes, undefined, "no connection is opened");
+  }
+  const writes = [];
+  await assert.rejects(
+    fakeImap("* OK ready", tag => [`${tag} OK done`], { writes, proxyStatus: -2142568446 }),
+    /Cannot resolve the proxy/
+  );
+  assert.equal(writes.socketTypes, undefined, "no connection is opened");
 });
