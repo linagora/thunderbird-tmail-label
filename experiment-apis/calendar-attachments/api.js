@@ -22,8 +22,14 @@ var CalendarAttachmentData = {
   },
 
   isWebLink(attachment) {
-    return !this.isBinary(attachment) &&
-      ["http", "https"].includes(attachment.uri?.scheme?.toLowerCase());
+    return this.isLink(attachment) &&
+      ["http", "https"].includes(attachment.uri.scheme?.toLowerCase());
+  },
+
+  // Any link, whatever its scheme: Thunderbird's Attach > Webpage accepts
+  // them all. Only http(s) links are opened.
+  isLink(attachment) {
+    return !this.isBinary(attachment) && !!attachment.uri;
   },
 
   displayName(attachment) {
@@ -377,7 +383,7 @@ var calendarAttachments = class extends ExtensionAPI {
       }
     } else {
       const summary = state.doc.getElementById("calendar-item-summary");
-      const urls = new Set(attachments.filter(attachment => this.data.isWebLink(attachment))
+      const urls = new Set(attachments.filter(attachment => this.data.isLink(attachment))
         .map(attachment => attachment.uri.spec));
       const items = [...summary.querySelectorAll(".attachment-template")].filter(item => !item.hidden);
       for (const item of items) {
@@ -396,7 +402,7 @@ var calendarAttachments = class extends ExtensionAPI {
     const { doc, editor } = state;
     const win = doc.defaultView;
     const attachments = this.attachments(state)
-      .filter(att => this.data.isBinary(att) || this.data.isWebLink(att));
+      .filter(att => this.data.isBinary(att) || this.data.isLink(att));
     this.syncNative(state, attachments);
     const focus = this.focusedRowControl(state);
     state.rows.replaceChildren();
@@ -420,24 +426,29 @@ var calendarAttachments = class extends ExtensionAPI {
       const row = this.element(doc, "hbox", { align: "center", style: "display: flex; align-items: center; margin: 0; padding: 0; min-height: 0;" });
       const binary = this.data.isBinary(attachment);
       const name = this.data.displayName(attachment);
-      const download = doc.createElementNS("http://www.w3.org/1999/xhtml", "a");
-      download.textContent = name;
-      download.setAttribute("href", binary ? "#" : attachment.uri.spec);
-      download.style.cssText = "display: block; color: var(--link-color, #58a6ff); text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; min-width: 0; flex: 1; margin: 0; padding: 2px 0;";
-      download.addEventListener("click", event => {
-        event.preventDefault();
-        Promise.resolve().then(() => {
-          if (binary) {
-            return this.saveFile(state, attachment);
-          }
-          if (this.data.isWebLink(attachment)) {
-            openLinkExternally(attachment.uri, { addToHistory: false });
-          }
-          return undefined;
-        }).catch(error => this.showError(doc, error));
-      });
-      download.setAttribute("title", binary ? "Download attachment" : attachment.uri.spec);
-      row.append(download);
+      if (binary || this.data.isWebLink(attachment)) {
+        const download = doc.createElementNS("http://www.w3.org/1999/xhtml", "a");
+        download.textContent = name;
+        download.setAttribute("href", binary ? "#" : attachment.uri.spec);
+        download.style.cssText = "display: block; color: var(--link-color, #58a6ff); text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; min-width: 0; flex: 1; margin: 0; padding: 2px 0;";
+        download.addEventListener("click", event => {
+          event.preventDefault();
+          Promise.resolve().then(() => binary
+            ? this.saveFile(state, attachment)
+            : openLinkExternally(attachment.uri, { addToHistory: false }))
+            .catch(error => this.showError(doc, error));
+        });
+        download.setAttribute("title", binary ? "Download attachment" : attachment.uri.spec);
+        row.append(download);
+      } else {
+        // Another scheme (ftp:, mailto:, javascript:...) is listed so that it can be
+        // removed, as plain text: it is not opened.
+        const text = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+        text.textContent = name;
+        text.setAttribute("title", attachment.uri.spec);
+        text.style.cssText = "display: block; overflow-wrap: anywhere; min-width: 0; flex: 1; margin: 0; padding: 2px 0;";
+        row.append(text);
+      }
       if (editor && !readOnly) {
         row.append(this.button(doc, "Remove", () => {
           const list = doc.getElementById("attachment-link");

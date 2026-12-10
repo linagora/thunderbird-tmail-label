@@ -329,3 +329,61 @@ test("a file that cannot be read is reported by its name, not by the raw error",
   scope.IOUtils = { read: async (path, { maxBytes }) => new Uint8Array(maxBytes) };
   await assert.rejects(ui.readFile(unreadable), { message: "secret.pdf: choose a file no larger than 5 MiB." });
 });
+
+test("lists a link of any scheme, as plain text, so that the block agrees with the tab", () => {
+  const node = () => ({
+    attributes: {}, children: [], style: {}, hidden: false, listeners: {},
+    setAttribute(key, value) { this.attributes[key] = value; },
+    getAttribute(key) { return this.attributes[key]; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren() { this.children = []; },
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+  });
+  const elements = { "attachment-link": node(), "event-grid-tab-attachments": node() };
+  const win = {
+    gAttachMap: {
+      a: webAttachment("ftp://files.example.com/agenda.pdf"),
+      b: webAttachment("javascript:alert(document.domain)"),
+      c: webAttachment("https://example.com/doc.pdf"),
+    },
+    attachmentTabLabel: "Attachments:",
+    calendarItem: { calendar: { readOnly: false } },
+  };
+  const created = [];
+  const doc = {
+    defaultView: win,
+    createXULElement: node,
+    createElementNS: (ns, tag) => { const element = { ...node(), tag }; created.push(element); return element; },
+    getElementById: id => elements[id],
+  };
+  const state = { doc, editor: true, hiddenNative: new Map(), rows: node(), heading: node(), root: node(), add: node(), menus: [] };
+  ui.render(state);
+  assert.equal(state.heading.textContent, "Attachments (3)");
+  assert.equal(elements["event-grid-tab-attachments"].label, "Attachments: (3)");
+  assert.equal(state.rows.children.length, 3);
+  const [ftp, js, https] = state.rows.children.map(row => row.children[0]);
+  for (const text of [ftp, js]) {
+    assert.equal(text.tag, "span");
+    assert.equal(text.attributes.href, undefined);
+    assert.equal(text.listeners.click, undefined);
+  }
+  assert.equal(ftp.textContent, "ftp://files.example.com/agenda.pdf");
+  assert.equal(js.textContent, "javascript:alert(document.domain)");
+  assert.equal(https.tag, "a");
+  assert.deepEqual(state.rows.children.map(row => row.children[1].attributes["aria-label"]), [
+    "Remove ftp://files.example.com/agenda.pdf", "Remove javascript:alert(document.domain)", "Remove https://example.com/doc.pdf",
+  ]);
+});
+
+test("hides the summary's native row of a link of any scheme, which the block lists", () => {
+  const uri = "ftp://files.example.com/agenda.pdf";
+  const item = { hidden: false, querySelector: () => ({ getAttribute: () => uri }) };
+  const row = { hidden: false };
+  const summary = { querySelectorAll: () => [item], querySelector: () => row };
+  const state = { editor: false, doc: { getElementById: () => summary }, hiddenNative: new Map() };
+  ui.syncNative(state, [webAttachment(uri)]);
+  assert.equal(item.hidden, true);
+  assert.equal(row.hidden, true);
+  assert.equal(data.isLink(webAttachment(uri)), true);
+  assert.equal(data.isLink(attachment("AAAA")), false);
+});
