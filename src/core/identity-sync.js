@@ -210,11 +210,15 @@ const IdentitySyncService = {
     if (!details.signatureIsPlainText) {
       text = text
         .replace(/<!--[\s\S]*?-->/g, "")
-        .replace(/<br\b[^>]*>/gi, "\n")
+        .replace(/<(style|script|head|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/<(br|hr)\b[^>]*>/gi, "\n")
         .replace(/<\/?(p|div|pre|blockquote|li|ul|ol|table|tbody|tr|td|th|h[1-6])\b[^>]*>/gi, "\n")
         .replace(/<[^>]*>/g, "")
-        .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
-        .replace(/&#45;|&#x2d;/gi, "-");
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&#(x[0-9a-f]+|\d+);/gi, (entity, code) => {
+          const point = code[0].toLowerCase() === "x" ? parseInt(code.slice(1), 16) : parseInt(code, 10);
+          return point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+        });
     }
     return /^\s*--[ \t\u00a0]*(\r?\n|$)/.test(text);
   },
