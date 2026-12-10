@@ -106,6 +106,16 @@
         ]
       },
       {
+        "name": "setIdentitySuppressSigSep",
+        "type": "function",
+        "description": "Set whether Thunderbird leaves out its \"-- \" separator line before the signature of an identity, which the identities API cannot set.",
+        "async": true,
+        "parameters": [
+          { "name": "identityId", "type": "string", "description": "The Thunderbird identity ID" },
+          { "name": "suppress", "type": "boolean", "description": "True to leave the separator out" }
+        ]
+      },
+      {
         "name": "getLabels",
         "type": "function",
         "description": "Fetch TMail labels from IMAP METADATA for a specific account/folder",

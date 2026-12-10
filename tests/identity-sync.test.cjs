@@ -12,9 +12,10 @@ const ALICE = {
 // The properties of Thunderbird's MailIdentity: its schema rejects any other one
 const MAIL_IDENTITY = ["name", "email", "signature", "signatureIsPlainText", "replyTo", "label", "organization", "composeHtml"];
 
-function service({ bccFails = false } = {}) {
+function service({ bccFails = false, served = [ALICE] } = {}) {
   const updates = [];
   const bccs = [];
+  const sigSeps = [];
   const strict = details => {
     for (const key of Object.keys(details)) {
       if (!MAIL_IDENTITY.includes(key)) {
@@ -25,11 +26,12 @@ function service({ bccFails = false } = {}) {
   const browser = {
     storage: { local: { get: async () => ({}), set: async () => {} } },
     imapMetadata: {
-      getIdentities: async () => ({ success: true, identities: [ALICE] }),
+      getIdentities: async () => ({ success: true, identities: served }),
       setIdentityBcc: async (id, bcc) => {
         if (bccFails) throw new Error("Unknown identity");
         bccs.push([id, bcc]);
       },
+      setIdentitySuppressSigSep: async (id, suppress) => { sigSeps.push([id, suppress]); },
     },
     identities: {
       list: async () => [{ id: "id1", email: "alice@open-paas.org" }],
@@ -41,7 +43,7 @@ function service({ bccFails = false } = {}) {
   vm.runInContext(`${load("core/constants.js")}
 ${load("core/identity-sync.js")}
 this.IdentitySyncService = IdentitySyncService;`, scope);
-  return { identities: scope.IdentitySyncService, updates, bccs };
+  return { identities: scope.IdentitySyncService, updates, bccs, sigSeps };
 }
 
 test("a server identity with a bcc is applied, its bcc apart from the identities API", async () => {
@@ -59,4 +61,39 @@ test("an identity that can not be applied is reported, and retried on its mappin
   await assert.rejects(identities.syncAccount("account1"), /Alice \(Linagora\): Unknown identity/);
   await assert.rejects(identities.syncAccount("account1"), /Unknown identity/);
   assert.deepEqual(updates.map(([id]) => id), ["id1", "id1"]);
+});
+
+test("a server signature that begins with a \"--\" line gets no second separator from Thunderbird", async () => {
+  // As seeded by scripts/qa-environment/seed.py
+  const html = '<p>--<br><b>Alice</b><br><span style="color:#1e88e5">Linagora</span>, Paris</p>';
+  const served = [{ ...ALICE, htmlSignature: html }];
+  const { identities, sigSeps } = service({ served });
+  await identities.syncAccount("account1");
+  assert.deepEqual(sigSeps, [["id1", true]]);
+  // Unchanged: set again, in case it was changed in Thunderbird
+  await identities.syncAccount("account1");
+  assert.deepEqual(sigSeps, [["id1", true], ["id1", true]]);
+  // The server signature loses its separator: Thunderbird adds its own again
+  served[0] = { ...ALICE, htmlSignature: "<p><b>Alice</b></p>" };
+  await identities.syncAccount("account1");
+  assert.deepEqual(sigSeps.at(-1), ["id1", false]);
+  const count = sigSeps.length;
+  await identities.syncAccount("account1");
+  assert.equal(sigSeps.length, count, "a signature without separator leaves the setting alone");
+});
+
+test("tells a signature that begins with a \"--\" line from one that does not", () => {
+  const { identities } = service();
+  const starts = (signature, signatureIsPlainText = false) => identities._startsWithSigSep({ signature, signatureIsPlainText });
+  for (const signature of ["<p>--<br>Alice</p>", "<div>-- </div><div>Alice</div>", "\n<p>--&nbsp;<br/>Alice</p>",
+    "<!-- sig --><p>--</p><p>Alice</p>", "<p><span>&#45;&#45;</span><br>Alice</p>", "--"]) {
+    assert.equal(starts(signature), true, signature);
+  }
+  for (const signature of ["<p>Alice</p>", "<p>-- Alice</p>", "<p>---<br>Alice</p>", "<p>Alice<br>--</p>", "", undefined]) {
+    assert.equal(starts(signature), false, signature);
+  }
+  assert.equal(starts("--\nAlice\nLinagora, Paris", true), true);
+  assert.equal(starts("-- \r\nAlice", true), true);
+  assert.equal(starts("--Alice", true), false);
+  assert.equal(starts("<p>--<br>Alice</p>", true), false);
 });

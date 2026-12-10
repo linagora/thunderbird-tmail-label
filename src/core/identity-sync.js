@@ -144,6 +144,11 @@ const IdentitySyncService = {
       if (serverIdentity.bcc || existing.serverIdentity?.bcc) {
         await browser.imapMetadata.setIdentityBcc(existing.tbIdentityId, serverIdentity.bcc || "");
       }
+      // Give Thunderbird its separator back when the server signature no longer has one
+      const hadSeparator = !!existing.serverIdentity && this._startsWithSigSep(this._buildDetails(existing.serverIdentity));
+      if (this._startsWithSigSep(details) || hadSeparator) {
+        await browser.imapMetadata.setIdentitySuppressSigSep(existing.tbIdentityId, this._startsWithSigSep(details));
+      }
       existing.serverIdentity = serverIdentity;
       console.log("Twake Mail: Updated identity", existing.tbIdentityId, serverIdentity.displayName);
       return;
@@ -168,6 +173,9 @@ const IdentitySyncService = {
     if (serverIdentity.bcc) {
       await browser.imapMetadata.setIdentityBcc(tbIdentityId, serverIdentity.bcc);
     }
+    if (this._startsWithSigSep(details)) {
+      await browser.imapMetadata.setIdentitySuppressSigSep(tbIdentityId, true);
+    }
     console.log(matchByEmail ? "Twake Mail: Matched identity by email" : "Twake Mail: Created identity",
       tbIdentityId, serverIdentity.displayName);
   },
@@ -189,6 +197,26 @@ const IdentitySyncService = {
     if (serverIdentity.replyTo) details.replyTo = serverIdentity.replyTo;
     // The identities API has no bcc (it rejects the whole call): see imapMetadata.setIdentityBcc
     return details;
+  },
+
+  /**
+   * Whether the signature applied by these details begins with a "--" line, as
+   * Twake signatures often do: Thunderbird would add its own "-- " line above it
+   * (it only skips it for a signature that begins with "-- " and a line break).
+   */
+  _startsWithSigSep(details) {
+    if (!details.signature) return false;
+    let text = details.signature;
+    if (!details.signatureIsPlainText) {
+      text = text
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<br\b[^>]*>/gi, "\n")
+        .replace(/<\/?(p|div|pre|blockquote|li|ul|ol|table|tbody|tr|td|th|h[1-6])\b[^>]*>/gi, "\n")
+        .replace(/<[^>]*>/g, "")
+        .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
+        .replace(/&#45;|&#x2d;/gi, "-");
+    }
+    return /^\s*--[ \t\u00a0]*(\r?\n|$)/.test(text);
   },
 
   getIdentities(accountId) {
