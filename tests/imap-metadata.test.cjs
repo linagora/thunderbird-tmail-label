@@ -173,7 +173,7 @@ test("tells a server without METADATA apart from a failed read", async () => {
   assert.equal(bad.unsupported, true);
   const no = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", (tag, command) =>
     [command.startsWith("GETMETADATA") ? `${tag} NO try later` : `${tag} OK done`]).catch(error => error);
-  assert.match(no.message, /GETMETADATA failed: A2 NO try later/);
+  assert.match(no.message, /GETMETADATA failed: A3 NO try later/);
   assert.equal(no.unsupported, undefined);
   const login = await fakeImap("* OK ready", tag => [`${tag} NO bad password`]).catch(error => error);
   assert.match(login.message, /Login failed/);
@@ -229,7 +229,7 @@ test("a STARTTLS account upgrades the connection before sending LOGIN", async ()
     assert.equal(labels.length, 1);
     assert.deepEqual(Array.from(writes.socketTypes), ["starttls"]);
     assert.deepEqual(writes.map(write => [write.command.split(" ")[1], write.tls]),
-      [["STARTTLS", false], ["CAPABILITY", true], ["LOGIN", true], ["GETMETADATA", true], ["LOGOUT", true]]);
+      [["STARTTLS", false], ["CAPABILITY", true], ["LOGIN", true], ["CAPABILITY", true], ["GETMETADATA", true], ["LOGOUT", true]]);
   }
 });
 
@@ -371,19 +371,58 @@ test("reports network failures as a short sentence, not the raw XPCOM error", as
 
 test("enables UTF8=ACCEPT before GETMETADATA when the server offers it", async () => {
   const label = bytes('* METADATA "INBOX" (/private/vendor/tmail/labels/l1/keyword "kw1" /private/vendor/tmail/labels/l1/displayname "Équipe RH")');
-  const server = (enable) => (tag, command) =>
+  const server = (enable, capabilities = "") => (tag, command) =>
     command.startsWith("ENABLE") ? [...(enable === "OK" ? ["* ENABLED UTF8=ACCEPT"] : []), `${tag} ${enable} done`]
-      : command.startsWith("GETMETADATA") ? [label, `${tag} OK done`] : [`${tag} OK done`];
+      : command.startsWith("CAPABILITY") ? [...(capabilities ? [`* CAPABILITY ${capabilities}`] : []), `${tag} OK done`]
+        : command.startsWith("GETMETADATA") ? [label, `${tag} OK done`] : [`${tag} OK done`];
+  const commands = writes => writes.map(write => write.command.split(" ")[1]);
   for (const enable of ["OK", "NO", "BAD"]) {
     const writes = [];
     const labels = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE UTF8=ACCEPT] ready", server(enable), { writes });
-    assert.deepEqual(writes.map(write => write.command.split(" ")[1]), ["LOGIN", "ENABLE", "GETMETADATA", "LOGOUT"]);
-    assert.equal(writes[1].command, "A2 ENABLE UTF8=ACCEPT");
+    assert.deepEqual(commands(writes), ["LOGIN", "CAPABILITY", "ENABLE", "GETMETADATA", "LOGOUT"]);
+    assert.equal(writes[2].command, "A3 ENABLE UTF8=ACCEPT");
     assert.equal(labels[0].displayName, "Équipe RH");
   }
   const writes = [];
   await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE] ready", server("OK"), { writes });
-  assert.deepEqual(writes.map(write => write.command.split(" ")[1]), ["LOGIN", "GETMETADATA", "LOGOUT"]);
+  assert.deepEqual(commands(writes), ["LOGIN", "CAPABILITY", "GETMETADATA", "LOGOUT"]);
+});
+
+test("asks tmail-backend, which announces no capability with its greeting nor its LOGIN, for them before GETMETADATA", async () => {
+  const label = bytes('* METADATA "INBOX" (/private/vendor/tmail/labels/l1/keyword "kw1" /private/vendor/tmail/labels/l1/displayname "Équipe RH")');
+  let enabled = false;
+  const tmail = capabilities => (tag, command) => {
+    if (command.startsWith("CAPABILITY")) return [`* CAPABILITY ${capabilities}`, `${tag} OK CAPABILITY completed.`];
+    if (command.startsWith("ENABLE")) { enabled = true; return ["* ENABLED UTF8=ACCEPT", `${tag} OK ENABLE completed.`]; }
+    if (command.startsWith("GETMETADATA")) {
+      return [enabled ? label : label.replace(/[^\x00-\x7f]+/g, "?"), `${tag} OK GETMETADATA completed.`];
+    }
+    return [`${tag} OK ${command.split(" ")[0]} completed.`];
+  };
+  const writes = [];
+  const labels = await fakeImap("* OK JAMES IMAP4rev1 Server ready.", tmail("IMAP4rev1 ENABLE METADATA UTF8=ACCEPT"), { writes });
+  assert.match(writes[0].command, /^A1 LOGIN /);
+  assert.deepEqual(writes.slice(1).map(write => write.command), [
+    "A2 CAPABILITY", "A3 ENABLE UTF8=ACCEPT", "A4 GETMETADATA \"INBOX\" (DEPTH infinity) /private/vendor/tmail/labels", "A5 LOGOUT",
+  ]);
+  assert.equal(labels[0].displayName, "Équipe RH");
+
+  // The capabilities announced once authenticated decide: here no METADATA
+  const error = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", tmail("IMAP4rev1 IDLE")).catch(e => e);
+  assert.equal(error.unsupported, true);
+
+  // A server that announces them with its OK to LOGIN is not asked again
+  const announced = [];
+  await fakeImap("* OK ready", (tag, command) => command.startsWith("LOGIN")
+    ? [`${tag} OK [CAPABILITY IMAP4rev1 METADATA] done`] : [`${tag} OK done`], { writes: announced });
+  assert.deepEqual(announced.map(write => write.command.split(" ")[1]), ["LOGIN", "GETMETADATA", "LOGOUT"]);
+
+  // A refused CAPABILITY goes on with the capabilities known before login
+  const refused = [];
+  const read = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE UTF8=ACCEPT] ready", (tag, command) =>
+    command.startsWith("CAPABILITY") ? [`${tag} BAD no`] : tmail("")(tag, command), { writes: refused });
+  assert.deepEqual(refused.map(write => write.command.split(" ")[1]), ["LOGIN", "CAPABILITY", "ENABLE", "GETMETADATA", "LOGOUT"]);
+  assert.equal(read[0].displayName, "Équipe RH");
 });
 
 test("opens the raw connection directly when Thunderbird uses no proxy", async () => {
