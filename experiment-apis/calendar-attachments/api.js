@@ -503,10 +503,7 @@ var calendarAttachments = class extends ExtensionAPI {
     const pending = [];
     const hashes = new Set(Object.keys(win.gAttachMap));
     for (const file of picker.files) {
-      if (file.fileSize > this.data.MAX_FILE_BYTES) {
-        throw new Error(`${file.leafName}: choose a file no larger than 5 MiB.`);
-      }
-      const bytes = await IOUtils.read(file.path, { maxBytes: this.data.MAX_FILE_BYTES + 1 });
+      const bytes = await this.readFile(file);
       const attachment = new CalAttachment();
       attachment.rawData = this.data.encode(bytes);
       attachment.encoding = "BASE64";
@@ -535,6 +532,30 @@ var calendarAttachments = class extends ExtensionAPI {
     }
     win.updateAccept();
     this.render(state);
+  }
+
+  /**
+   * The bytes of a picked file. A file that is missing or cannot be read
+   * (nsIFile and IOUtils errors) is reported by its name: the raw error only
+   * goes to the console.
+   */
+  async readFile(file) {
+    let size;
+    let bytes;
+    try {
+      size = file.fileSize;
+      if (size <= this.data.MAX_FILE_BYTES) {
+        bytes = await IOUtils.read(file.path, { maxBytes: this.data.MAX_FILE_BYTES + 1 });
+      }
+    } catch (error) {
+      console.error("Twake Mail: Could not read the file to attach", file.path, error);
+      throw new Error(`${file.leafName}: the file could not be read.`);
+    }
+    // The file may have grown since its size was read
+    if (size > this.data.MAX_FILE_BYTES || bytes.length > this.data.MAX_FILE_BYTES) {
+      throw new Error(`${file.leafName}: choose a file no larger than 5 MiB.`);
+    }
+    return bytes;
   }
 
   async saveFile(state, attachment) {
