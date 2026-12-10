@@ -86,7 +86,8 @@ test("tells a signature that begins with a \"--\" line from one that does not", 
   const { identities } = service();
   const starts = (signature, signatureIsPlainText = false) => identities._startsWithSigSep({ signature, signatureIsPlainText });
   for (const signature of ["<p>--<br>Alice</p>", "<div>-- </div><div>Alice</div>", "\n<p>--&nbsp;<br/>Alice</p>",
-    "<!-- sig --><p>--</p><p>Alice</p>", "<p><span>&#45;&#45;</span><br>Alice</p>", "--"]) {
+    "<!-- sig --><p>--</p><p>Alice</p>", "<p><span>&#45;&#45;</span><br>Alice</p>", "--",
+    "<style>p{margin:0}</style><p>--<br>Alice</p>", "<html><head><title>Sig</title></head><body>&#045;&#x2D;<hr>Alice</body></html>"]) {
     assert.equal(starts(signature), true, signature);
   }
   for (const signature of ["<p>Alice</p>", "<p>-- Alice</p>", "<p>---<br>Alice</p>", "<p>Alice<br>--</p>", "", undefined]) {

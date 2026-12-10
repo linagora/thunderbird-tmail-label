@@ -375,15 +375,15 @@ test("lists a link of any scheme, as plain text, so that the block agrees with t
   ]);
 });
 
-test("hides the summary's native row of a link of any scheme, which the block lists", () => {
+test("the summary leaves a link that is not http(s) in Thunderbird's own row, which opens it", () => {
   const uri = "ftp://files.example.com/agenda.pdf";
   const item = { hidden: false, querySelector: () => ({ getAttribute: () => uri }) };
   const row = { hidden: false };
   const summary = { querySelectorAll: () => [item], querySelector: () => row };
   const state = { editor: false, doc: { getElementById: () => summary }, hiddenNative: new Map() };
   ui.syncNative(state, [webAttachment(uri)]);
-  assert.equal(item.hidden, true);
-  assert.equal(row.hidden, true);
+  assert.equal(item.hidden, false);
+  assert.equal(row.hidden, false);
   assert.equal(data.isLink(webAttachment(uri)), true);
   assert.equal(data.isLink(attachment("AAAA")), false);
 });

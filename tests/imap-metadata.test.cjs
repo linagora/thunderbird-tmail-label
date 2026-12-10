@@ -417,8 +417,17 @@ test("asks tmail-backend, which announces no capability with its greeting nor it
     ? [`${tag} OK [CAPABILITY IMAP4rev1 METADATA] done`] : [`${tag} OK done`], { writes: announced });
   assert.deepEqual(announced.map(write => write.command.split(" ")[1]), ["LOGIN", "GETMETADATA", "LOGOUT"]);
 
+  // Nor one that sends them untagged before its OK to LOGIN
+  const untagged = [];
+  enabled = false;
+  const utf8 = await fakeImap("* OK ready", (tag, command) => command.startsWith("LOGIN")
+    ? ["* CAPABILITY IMAP4rev1 ENABLE METADATA UTF8=ACCEPT", `${tag} OK done`] : tmail("")(tag, command), { writes: untagged });
+  assert.deepEqual(untagged.map(write => write.command.split(" ")[1]), ["LOGIN", "ENABLE", "GETMETADATA", "LOGOUT"]);
+  assert.equal(utf8[0].displayName, "Équipe RH");
+
   // A refused CAPABILITY goes on with the capabilities known before login
   const refused = [];
+  enabled = false;
   const read = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA ENABLE UTF8=ACCEPT] ready", (tag, command) =>
     command.startsWith("CAPABILITY") ? [`${tag} BAD no`] : tmail("")(tag, command), { writes: refused });
   assert.deepEqual(refused.map(write => write.command.split(" ")[1]), ["LOGIN", "CAPABILITY", "ENABLE", "GETMETADATA", "LOGOUT"]);

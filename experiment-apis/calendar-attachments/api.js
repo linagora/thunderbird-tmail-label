@@ -383,7 +383,7 @@ var calendarAttachments = class extends ExtensionAPI {
       }
     } else {
       const summary = state.doc.getElementById("calendar-item-summary");
-      const urls = new Set(attachments.filter(attachment => this.data.isLink(attachment))
+      const urls = new Set(attachments.filter(attachment => this.data.isWebLink(attachment))
         .map(attachment => attachment.uri.spec));
       const items = [...summary.querySelectorAll(".attachment-template")].filter(item => !item.hidden);
       for (const item of items) {
@@ -401,8 +401,10 @@ var calendarAttachments = class extends ExtensionAPI {
   render(state) {
     const { doc, editor } = state;
     const win = doc.defaultView;
-    const attachments = this.attachments(state)
-      .filter(att => this.data.isBinary(att) || this.data.isLink(att));
+    // The editor lists every link, to remove it. The summary leaves a link that
+    // is not http(s) in Thunderbird's own row, which opens it as Thunderbird does.
+    const attachments = this.attachments(state).filter(att => this.data.isBinary(att) ||
+      (editor ? this.data.isLink(att) : this.data.isWebLink(att)));
     this.syncNative(state, attachments);
     const focus = this.focusedRowControl(state);
     state.rows.replaceChildren();

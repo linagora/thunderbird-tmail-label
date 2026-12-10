@@ -376,10 +376,9 @@ var imapMetadata = class extends ExtensionAPI {
         // server that announces none with its OK to LOGIN (tmail-backend) is
         // asked for them.
         const afterLogin = (line) => {
-          const announced = this.parseCapabilities(line);
+          const announced = this.parseCapabilities(line) || authenticatedCapabilities;
           if (!announced) {
             state = "authenticated-capability";
-            authenticatedCapabilities = null;
             sendCommand("CAPABILITY");
             return;
           }
@@ -487,7 +486,10 @@ var imapMetadata = class extends ExtensionAPI {
                     return;
                   }
                 } else if (state === "login") {
-                  if (line.startsWith("+") && loginContinuations.length) {
+                  if (line.startsWith("* ") && this.parseCapabilities(line)) {
+                    // Sent before the OK to LOGIN: these are the authenticated ones
+                    authenticatedCapabilities = this.parseCapabilities(line);
+                  } else if (line.startsWith("+") && loginContinuations.length) {
                     send(loginContinuations.shift(), "<redacted>");
                   } else if (line.match(/^A\d+ OK/)) {
                     afterLogin(line);
@@ -671,8 +673,7 @@ var imapMetadata = class extends ExtensionAPI {
   }
 
   /**
-   * Capability list announced by a "[CAPABILITY ...]" response code or a
-   * "* CAPABILITY" response, upper-cased; null when the line has none.
+   * The Thunderbird identity of this key: never a new one.
    */
   getIdentity(identityId) {
     const accountManager = Cc[
@@ -686,6 +687,10 @@ var imapMetadata = class extends ExtensionAPI {
     return identity;
   }
 
+  /**
+   * Capability list announced by a "[CAPABILITY ...]" response code or a
+   * "* CAPABILITY" response, upper-cased; null when the line has none.
+   */
   parseCapabilities(line) {
     const match = line.match(/\[CAPABILITY ([^\]]*)\]/i) || line.match(/^\* CAPABILITY (.*)$/i);
     return match ? match[1].trim().toUpperCase().split(/\s+/) : null;
