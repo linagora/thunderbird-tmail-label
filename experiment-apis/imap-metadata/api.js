@@ -126,16 +126,17 @@ var imapMetadata = class extends ExtensionAPI {
          * bcc. An empty bcc turns the automatic Bcc off.
          */
         async setIdentityBcc(identityId, bcc) {
-          const accountManager = Cc[
-            "@mozilla.org/messenger/account-manager;1"
-          ].getService(Ci.nsIMsgAccountManager);
-          // getIdentity would create a missing identity
-          const identity = accountManager.allIdentities.find(i => i.key === identityId);
-          if (!identity) {
-            throw new ExtensionError(`Unknown identity: ${identityId}`);
-          }
+          const identity = self.getIdentity(identityId);
           identity.doBcc = !!bcc;
           identity.doBccList = bcc || "";
+        },
+
+        /**
+         * Whether Thunderbird adds its "-- " line before the signature of an
+         * identity: the identities API cannot set it.
+         */
+        async setIdentitySuppressSigSep(identityId, suppress) {
+          self.getIdentity(identityId).suppressSigSep = suppress;
         },
 
         /**
@@ -673,6 +674,18 @@ var imapMetadata = class extends ExtensionAPI {
    * Capability list announced by a "[CAPABILITY ...]" response code or a
    * "* CAPABILITY" response, upper-cased; null when the line has none.
    */
+  getIdentity(identityId) {
+    const accountManager = Cc[
+      "@mozilla.org/messenger/account-manager;1"
+    ].getService(Ci.nsIMsgAccountManager);
+    // getIdentity would create a missing identity
+    const identity = accountManager.allIdentities.find(i => i.key === identityId);
+    if (!identity) {
+      throw new ExtensionError(`Unknown identity: ${identityId}`);
+    }
+    return identity;
+  }
+
   parseCapabilities(line) {
     const match = line.match(/\[CAPABILITY ([^\]]*)\]/i) || line.match(/^\* CAPABILITY (.*)$/i);
     return match ? match[1].trim().toUpperCase().split(/\s+/) : null;
