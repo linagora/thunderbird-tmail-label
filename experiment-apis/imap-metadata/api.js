@@ -315,6 +315,8 @@ var imapMetadata = class extends ExtensionAPI {
         let commandTag = 0;
         let loginContinuations = [];
         let capabilities = null;
+        // Capabilities the server announces once authenticated.
+        let authenticatedCapabilities = null;
         let state = "greeting";
         let responseBuffer = "";
         const items = [];
@@ -369,16 +371,29 @@ var imapMetadata = class extends ExtensionAPI {
         };
 
         // Only capabilities announced once authenticated tell whether the
-        // server has METADATA: they often change after login.
+        // server has METADATA and ENABLE: they often change after login. A
+        // server that announces none with its OK to LOGIN (tmail-backend) is
+        // asked for them.
         const afterLogin = (line) => {
           const announced = this.parseCapabilities(line);
+          if (!announced) {
+            state = "authenticated-capability";
+            authenticatedCapabilities = null;
+            sendCommand("CAPABILITY");
+            return;
+          }
+          authenticated(announced);
+        };
+
+        const authenticated = (announced) => {
           if (announced && !announced.includes("METADATA") && !announced.includes("METADATA-SERVER")) {
             fail(this.unsupported("The server does not support IMAP METADATA"));
             return;
           }
+          const known = announced || capabilities;
           // Without UTF8=ACCEPT (RFC 6855), tmail-backend replaces the
           // non-ASCII characters of quoted values with "?".
-          if (capabilities && capabilities.includes("ENABLE") && capabilities.includes("UTF8=ACCEPT")) {
+          if (known && known.includes("ENABLE") && known.includes("UTF8=ACCEPT")) {
             state = "enable";
             sendCommand("ENABLE UTF8=ACCEPT");
             return;
@@ -479,6 +494,14 @@ var imapMetadata = class extends ExtensionAPI {
                     reject(new Error("Login failed: " + line));
                     cleanup();
                     return;
+                  }
+                } else if (state === "authenticated-capability") {
+                  authenticatedCapabilities = this.parseCapabilities(line) || authenticatedCapabilities;
+                  if (line.match(/^A\d+ OK/)) {
+                    authenticated(authenticatedCapabilities);
+                  } else if (line.match(/^A\d+ (NO|BAD)/)) {
+                    // Go on with the capabilities known before login.
+                    authenticated(null);
                   }
                 } else if (state === "enable") {
                   // A refused ENABLE only costs the non-ASCII characters.
