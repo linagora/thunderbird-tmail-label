@@ -306,3 +306,26 @@ test("removing an attachment keeps the focus in the block, through the list obse
     assert.equal(focused, state.add);
   })();
 });
+
+test("a file that cannot be read is reported by its name, not by the raw error", async () => {
+  const logged = [];
+  scope.console = { error: (...args) => logged.push(args) };
+  scope.IOUtils = { read: async () => { throw new Error("NotReadableError: Could not open the file"); } };
+  const missing = {
+    leafName: "qz-does-not-exist.pdf", path: "/tmp/qz-does-not-exist.pdf",
+    get fileSize() { throw new Error("Component returned failure code: 0x80520012 (NS_ERROR_FILE_NOT_FOUND) [nsIFile.fileSize]"); },
+  };
+  await assert.rejects(ui.readFile(missing), { message: "qz-does-not-exist.pdf: the file could not be read." });
+  const unreadable = { leafName: "secret.pdf", path: "/tmp/secret.pdf", fileSize: 10 };
+  await assert.rejects(ui.readFile(unreadable), { message: "secret.pdf: the file could not be read." });
+  assert.equal(logged.length, 2);
+  assert.match(String(logged[0][2].message), /NS_ERROR_FILE_NOT_FOUND/);
+
+  scope.IOUtils = { read: async (path, { maxBytes }) => new Uint8Array(Math.min(maxBytes, 3)) };
+  assert.equal((await ui.readFile(unreadable)).length, 3);
+  const large = { leafName: "big.iso", path: "/tmp/big.iso", fileSize: data.MAX_FILE_BYTES + 1 };
+  await assert.rejects(ui.readFile(large), { message: "big.iso: choose a file no larger than 5 MiB." });
+  // A file that grew past the limit once its size was read
+  scope.IOUtils = { read: async (path, { maxBytes }) => new Uint8Array(maxBytes) };
+  await assert.rejects(ui.readFile(unreadable), { message: "secret.pdf: choose a file no larger than 5 MiB." });
+});
