@@ -12,8 +12,9 @@ const ALICE = {
 // The properties of Thunderbird's MailIdentity: its schema rejects any other one
 const MAIL_IDENTITY = ["name", "email", "signature", "signatureIsPlainText", "replyTo", "label", "organization", "composeHtml"];
 
-function service({ bccFails = false, served = [ALICE], deleteFails = () => false } = {}) {
+function service({ bccFails = false, served = [ALICE], deleteFails = () => false, defaultId = "id0" } = {}) {
   const updates = [];
+  const creates = [];
   const deletes = [];
   let tbIdentities = [{ id: "id1", email: "alice@open-paas.org" }];
   const bccs = [];
@@ -38,7 +39,13 @@ function service({ bccFails = false, served = [ALICE], deleteFails = () => false
     identities: {
       list: async () => tbIdentities,
       update: async (id, details) => { strict(details); updates.push([id, details]); },
-      create: async (account, details) => { strict(details); return { id: "id2" }; },
+      create: async (account, details) => {
+        strict(details);
+        creates.push(details);
+        tbIdentities = [...tbIdentities, { id: "id2", email: details.email }];
+        return { id: "id2" };
+      },
+      getDefault: async () => ({ id: defaultId }),
       delete: async id => {
         deletes.push(id);
         if (deleteFails()) throw new Error("Identity in use");
@@ -51,7 +58,7 @@ function service({ bccFails = false, served = [ALICE], deleteFails = () => false
 ${load("core/identity-sync.js")}
 this.IdentitySyncService = IdentitySyncService;`, scope);
   return {
-    identities: scope.IdentitySyncService, updates, bccs, sigSeps, deletes,
+    identities: scope.IdentitySyncService, updates, bccs, sigSeps, deletes, creates,
     removeFromThunderbird: id => { tbIdentities = tbIdentities.filter(i => i.id !== id); },
   };
 }
@@ -81,12 +88,66 @@ test("an identity removed on the server whose delete fails is deleted again on t
   served.length = 0;
   await identities.syncAccount("account1");
   assert.deepEqual(deletes, ["id1"]);
+  // Waiting for its delete, it is no longer listed as a server identity
+  assert.equal(identities.getIdentities("account1").length, 0);
   fail = false;
   await identities.syncAccount("account1");
   assert.deepEqual(deletes, ["id1", "id1"]);
   assert.equal(identities.getIdentities("account1").length, 0);
   await identities.syncAccount("account1");
   assert.deepEqual(deletes, ["id1", "id1"]);
+});
+
+test("the default identity of the account is never deleted, and then forgotten", async () => {
+  const served = [ALICE];
+  const { identities, deletes } = service({ served, defaultId: "id1" });
+  await identities.syncAccount("account1");
+  served.length = 0;
+  await identities.syncAccount("account1");
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, []);
+  assert.equal(identities.getIdentities("account1").length, 0);
+});
+
+test("a server identity with the email of one waiting for its delete takes it over", async () => {
+  const served = [ALICE];
+  const { identities, deletes, creates, updates } = service({ served, deleteFails: () => true });
+  await identities.syncAccount("account1");
+  served.length = 0;
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, ["id1"]);
+  served.push({ ...ALICE, id: "bb1c5d69", displayName: "Alice again" });
+  await identities.syncAccount("account1");
+  assert.deepEqual(creates, []);
+  assert.deepEqual(deletes, ["id1"]);
+  assert.deepEqual([updates.at(-1)[0], updates.at(-1)[1].name], ["id1", "Alice again"]);
+  assert.deepEqual([...identities.getIdentities("account1").map(i => i.id)], ["bb1c5d69"]);
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, ["id1"]);
+  assert.deepEqual(creates, []);
+});
+
+test("a server identity replaced by another with the same email keeps its Thunderbird identity", async () => {
+  const served = [ALICE];
+  const { identities, deletes, creates } = service({ served });
+  await identities.syncAccount("account1");
+  served[0] = { ...ALICE, id: "bb1c5d69" };
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, []);
+  assert.deepEqual(creates, []);
+  assert.deepEqual([...identities.getIdentities("account1").map(i => i.id)], ["bb1c5d69"]);
+});
+
+test("a server identity that comes back while waiting for its delete is listed again", async () => {
+  const served = [ALICE];
+  const { identities, deletes } = service({ served, deleteFails: () => true });
+  await identities.syncAccount("account1");
+  served.length = 0;
+  await identities.syncAccount("account1");
+  served.push(ALICE);
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, ["id1"]);
+  assert.deepEqual([...identities.getIdentities("account1").map(i => i.id)], ["aa0f4b58"]);
 });
 
 test("an identity removed on the server and already gone from Thunderbird is forgotten without a delete", async () => {
