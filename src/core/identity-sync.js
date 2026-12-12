@@ -13,7 +13,9 @@
 const IdentitySyncService = {
   _initialized: false,
 
-  // accountId -> Map(serverIdentityId -> { serverIdentity, tbIdentityId })
+  // accountId -> Map(serverIdentityId -> { serverIdentity, tbIdentityId, pendingDelete? })
+  // pendingDelete: the server removed the identity but deleting it in Thunderbird
+  // failed; the next sync tries again.
   _identityMap: new Map(),
 
   async init() {
@@ -96,9 +98,14 @@ const IdentitySyncService = {
     }
     const accountMap = this._identityMap.get(accountId);
 
-    // Build set of already-mapped TB identity IDs so fallback matching skips them
+    // Build set of already-mapped TB identity IDs so fallback matching skips them.
+    // An identity the server removed is left out: a server identity with the same
+    // email takes it over instead of creating a duplicate.
+    const serverIds = new Set(serverIdentities.map((i) => i.id));
     const mappedTbIds = new Set(
-      Array.from(accountMap.values()).map((e) => e.tbIdentityId)
+      Array.from(accountMap)
+        .filter(([serverId]) => serverIds.has(serverId))
+        .map(([, e]) => e.tbIdentityId)
     );
 
     const failures = [];
@@ -114,28 +121,47 @@ const IdentitySyncService = {
     }
 
     // Remove TB identities whose server counterpart no longer exists
-    const serverIds = new Set(serverIdentities.map((i) => i.id));
+    let defaultTbId;
     for (const [serverId, entry] of accountMap) {
-      if (!serverIds.has(serverId)) {
-        // Already gone from Thunderbird (removed by hand): nothing to delete.
-        if (!tbById.has(entry.tbIdentityId)) {
-          accountMap.delete(serverId);
-          continue;
-        }
-        try {
-          await browser.identities.delete(entry.tbIdentityId);
-          console.log("Twake Mail: Deleted identity", entry.tbIdentityId);
-          accountMap.delete(serverId);
-        } catch (e) {
-          // Keep the entry so that the next sync tries the delete again.
-          console.warn("Twake Mail: Could not delete identity", entry.tbIdentityId, e);
-        }
+      if (serverIds.has(serverId)) continue;
+      // Already gone from Thunderbird (removed by hand): nothing to delete.
+      if (!tbById.has(entry.tbIdentityId)) {
+        accountMap.delete(serverId);
+        continue;
+      }
+      if (defaultTbId === undefined) {
+        defaultTbId = await this._defaultIdentityId(accountId);
+      }
+      // Thunderbird never deletes the default identity of an account: retrying
+      // would fail at every sync, so it is kept and forgotten.
+      if (entry.tbIdentityId === defaultTbId) {
+        console.warn("Twake Mail: Keeping the default identity of the account", entry.tbIdentityId);
+        accountMap.delete(serverId);
+        continue;
+      }
+      try {
+        await browser.identities.delete(entry.tbIdentityId);
+        console.log("Twake Mail: Deleted identity", entry.tbIdentityId);
+        accountMap.delete(serverId);
+      } catch (e) {
+        // Keep the entry so that the next sync tries the delete again.
+        console.warn("Twake Mail: Could not delete identity", entry.tbIdentityId, e);
+        entry.pendingDelete = true;
       }
     }
 
     await this._saveState();
     if (failures.length) {
       throw new Error(`Could not apply identities (${failures.join("; ")})`);
+    }
+  },
+
+  async _defaultIdentityId(accountId) {
+    try {
+      return (await browser.identities.getDefault(accountId))?.id ?? null;
+    } catch (e) {
+      console.warn("Twake Mail: Could not read the default identity", accountId, e);
+      return null;
     }
   },
 
@@ -156,6 +182,7 @@ const IdentitySyncService = {
         await browser.imapMetadata.setIdentitySuppressSigSep(existing.tbIdentityId, this._startsWithSigSep(details));
       }
       existing.serverIdentity = serverIdentity;
+      delete existing.pendingDelete;
       console.log("Twake Mail: Updated identity", existing.tbIdentityId, serverIdentity.displayName);
       return;
     }
@@ -173,6 +200,12 @@ const IdentitySyncService = {
       tbIdentityId = (await browser.identities.create(accountId, details)).id;
     }
     mappedTbIds.add(tbIdentityId);
+    // A removed server identity mapped to the identity taken over: it is no longer to delete
+    for (const [otherId, entry] of accountMap) {
+      if (otherId !== serverIdentity.id && entry.tbIdentityId === tbIdentityId) {
+        accountMap.delete(otherId);
+      }
+    }
     // Map it before the bcc: a failed bcc must not create a second identity at the next sync,
     // which retries it on the known mapping
     accountMap.set(serverIdentity.id, { serverIdentity, tbIdentityId });
@@ -233,6 +266,7 @@ const IdentitySyncService = {
     const accountMap = this._identityMap.get(accountId);
     if (!accountMap) return [];
     return Array.from(accountMap.values())
+      .filter((e) => !e.pendingDelete)
       .map((e) => e.serverIdentity)
       .filter(Boolean)
       .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
