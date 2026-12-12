@@ -12,8 +12,10 @@ const ALICE = {
 // The properties of Thunderbird's MailIdentity: its schema rejects any other one
 const MAIL_IDENTITY = ["name", "email", "signature", "signatureIsPlainText", "replyTo", "label", "organization", "composeHtml"];
 
-function service({ bccFails = false, served = [ALICE] } = {}) {
+function service({ bccFails = false, served = [ALICE], deleteFails = () => false } = {}) {
   const updates = [];
+  const deletes = [];
+  let tbIdentities = [{ id: "id1", email: "alice@open-paas.org" }];
   const bccs = [];
   const sigSeps = [];
   const strict = details => {
@@ -34,16 +36,24 @@ function service({ bccFails = false, served = [ALICE] } = {}) {
       setIdentitySuppressSigSep: async (id, suppress) => { sigSeps.push([id, suppress]); },
     },
     identities: {
-      list: async () => [{ id: "id1", email: "alice@open-paas.org" }],
+      list: async () => tbIdentities,
       update: async (id, details) => { strict(details); updates.push([id, details]); },
       create: async (account, details) => { strict(details); return { id: "id2" }; },
+      delete: async id => {
+        deletes.push(id);
+        if (deleteFails()) throw new Error("Identity in use");
+        tbIdentities = tbIdentities.filter(i => i.id !== id);
+      },
     },
   };
   const scope = vm.createContext({ browser, console: { log() {}, warn() {}, error() {} } });
   vm.runInContext(`${load("core/constants.js")}
 ${load("core/identity-sync.js")}
 this.IdentitySyncService = IdentitySyncService;`, scope);
-  return { identities: scope.IdentitySyncService, updates, bccs, sigSeps };
+  return {
+    identities: scope.IdentitySyncService, updates, bccs, sigSeps, deletes,
+    removeFromThunderbird: id => { tbIdentities = tbIdentities.filter(i => i.id !== id); },
+  };
 }
 
 test("a server identity with a bcc is applied, its bcc apart from the identities API", async () => {
@@ -61,6 +71,33 @@ test("an identity that can not be applied is reported, and retried on its mappin
   await assert.rejects(identities.syncAccount("account1"), /Alice \(Linagora\): Unknown identity/);
   await assert.rejects(identities.syncAccount("account1"), /Unknown identity/);
   assert.deepEqual(updates.map(([id]) => id), ["id1", "id1"]);
+});
+
+test("an identity removed on the server whose delete fails is deleted again on the next sync", async () => {
+  const served = [ALICE];
+  let fail = true;
+  const { identities, deletes } = service({ served, deleteFails: () => fail });
+  await identities.syncAccount("account1");
+  served.length = 0;
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, ["id1"]);
+  fail = false;
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, ["id1", "id1"]);
+  assert.equal(identities.getIdentities("account1").length, 0);
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, ["id1", "id1"]);
+});
+
+test("an identity removed on the server and already gone from Thunderbird is forgotten without a delete", async () => {
+  const served = [ALICE];
+  const { identities, deletes, removeFromThunderbird } = service({ served });
+  await identities.syncAccount("account1");
+  served.length = 0;
+  removeFromThunderbird("id1");
+  await identities.syncAccount("account1");
+  assert.deepEqual(deletes, []);
+  assert.equal(identities.getIdentities("account1").length, 0);
 });
 
 test("a server signature that begins with a \"--\" line gets no second separator from Thunderbird", async () => {
