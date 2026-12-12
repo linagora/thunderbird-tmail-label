@@ -117,13 +117,19 @@ const IdentitySyncService = {
     const serverIds = new Set(serverIdentities.map((i) => i.id));
     for (const [serverId, entry] of accountMap) {
       if (!serverIds.has(serverId)) {
+        // Already gone from Thunderbird (removed by hand): nothing to delete.
+        if (!tbById.has(entry.tbIdentityId)) {
+          accountMap.delete(serverId);
+          continue;
+        }
         try {
           await browser.identities.delete(entry.tbIdentityId);
           console.log("Twake Mail: Deleted identity", entry.tbIdentityId);
+          accountMap.delete(serverId);
         } catch (e) {
+          // Keep the entry so that the next sync tries the delete again.
           console.warn("Twake Mail: Could not delete identity", entry.tbIdentityId, e);
         }
-        accountMap.delete(serverId);
       }
     }
 
