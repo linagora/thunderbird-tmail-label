@@ -71,9 +71,21 @@ var CalendarAttachmentData = {
   // the event chooses it, and "report\u202Efdp.exe" would otherwise be shown
   // and proposed for saving as "reportexe.pdf".
   safeName(name) {
-    return String(name).replace(/[\p{Cc}\p{Zl}\p{Zp}/\\:]/gu, "_")
-      .replace(/\p{Cf}/gu, "")
-      .replace(/^[. ]+|[. ]+$/g, "").slice(0, 180) || "attachment.bin";
+    // Trimmed with loops, after the truncation: a /[. ]+$/ pattern is
+    // quadratic on a long run of dots or spaces followed by another character.
+    const clean = String(name).replace(/[\p{Cc}\p{Zl}\p{Zp}/\\:]/gu, "_")
+      .replace(/\p{Cf}/gu, "");
+    const trimmed = c => c === "." || c === " ";
+    let start = 0;
+    while (start < clean.length && trimmed(clean[start])) {
+      start++;
+    }
+    const kept = clean.slice(start, start + 180);
+    let end = kept.length;
+    while (end > 0 && trimmed(kept[end - 1])) {
+      end--;
+    }
+    return kept.slice(0, end) || "attachment.bin";
   },
 
   encode(bytes) {

@@ -157,6 +157,17 @@ test("uses a safe filename for untrusted event attachment parameters", () => {
   assert.equal(data.fileName(attachment("AA==", { FILENAME: "../../secret\u0000.txt" })), "_.._secret_.txt");
   assert.equal(data.fileName(attachment("AA==", { "X-FILENAME": "agenda.pdf" })), "agenda.pdf");
   assert.equal(data.safeName("..."), "attachment.bin");
+  assert.equal(data.safeName(" . agenda.pdf. "), "agenda.pdf");
+  // Truncated, then trimmed of the dots and spaces the cut leaves at its end
+  assert.equal(data.safeName("a".repeat(179) + " b"), "a".repeat(179));
+});
+
+test("a long run of spaces or dots in a file name is handled in linear time", () => {
+  const started = Date.now();
+  assert.equal(data.safeName(" ".repeat(200000) + "x"), "x");
+  assert.equal(data.safeName("a" + ".".repeat(200000) + "b"), "a");
+  assert.equal(data.safeName("a" + " ".repeat(200000) + "b"), "a");
+  assert.ok(Date.now() - started < 500, "safeName took too long");
 });
 
 test("a file name cannot hide its real extension behind bidi or invisible characters", () => {
