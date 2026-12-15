@@ -14,12 +14,12 @@ let syncIntervalId = null;
 let lastSyncError = null;
 
 /**
- * Sync labels then identities of every account. Identities are synced even
- * when labels fail; the errors of both are reported together.
+ * Sync labels, identities then settings of every account. Each is synced
+ * even when the others fail; their errors are reported together.
  */
 async function syncAll() {
   const errors = [];
-  for (const service of [LabelSyncService, IdentitySyncService]) {
+  for (const service of [LabelSyncService, IdentitySyncService, SettingsSyncService]) {
     try {
       await service.syncAll();
     } catch (error) {
@@ -52,6 +52,7 @@ async function init() {
   // Initialize the sync services
   await LabelSyncService.init();
   await IdentitySyncService.init();
+  await SettingsSyncService.init();
 
   // Load settings
   const settings = await loadSettings();

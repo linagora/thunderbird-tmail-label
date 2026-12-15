@@ -5,6 +5,8 @@
 var { ExtensionCommon } = ChromeUtils.importESModule(
   "resource://gre/modules/ExtensionCommon.sys.mjs"
 );
+var { ExtensionSupport } = ChromeUtils.importESModule("resource:///modules/ExtensionSupport.sys.mjs");
+var { MailServices } = ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");
 var { ExtensionError } = ChromeUtils.importESModule(
   "resource://gre/modules/ExtensionUtils.sys.mjs"
 );
@@ -25,6 +27,8 @@ var { ExtensionError } = ChromeUtils.importESModule(
 var imapMetadata = class extends ExtensionAPI {
   getAPI(context) {
     const self = this;
+    this.extensionId = context.extension.id;
+    context.callOnClose(this);
 
     // Store event listeners
     if (!imapMetadata._eventListeners) {
@@ -137,6 +141,46 @@ var imapMetadata = class extends ExtensionAPI {
          */
         async setIdentitySuppressSigSep(identityId, suppress) {
           self.getIdentity(identityId).suppressSigSep = suppress;
+        },
+
+        /**
+         * The Twake Mail settings of an account (X-TMAIL-SETTINGS-GET), and
+         * the names of the team mailboxes the user can open.
+         */
+        async getTwakeSettings(accountId) {
+          try {
+            const { server } = self.getServerAndFolder(accountId, "INBOX");
+            return { success: true, ...await self.fetchTwakeSettings(server) };
+          } catch (error) {
+            console.error("Twake Mail: getTwakeSettings error", error);
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+          }
+        },
+
+        /**
+         * Whether Thunderbird asks for a read receipt by default for the
+         * messages of an identity. The identity then uses its own receipt
+         * preferences, which start as copies of the global ones.
+         */
+        async setIdentityReturnReceipt(identityId, request) {
+          self.setIdentityReturnReceipt(self.getIdentity(identityId), request);
+        },
+
+        /**
+         * Whether Thunderbird blocks the remote content of messages: one
+         * preference for every account.
+         */
+        async setRemoteContentBlocked(blocked) {
+          Services.prefs.setBoolPref("mailnews.message_display.disable_remote_image", blocked);
+        },
+
+        /**
+         * The Sender header of the messages sent from identities: identity id
+         * to the { name, email } it names. It replaces the previous map; the
+         * other identities send no Sender.
+         */
+        async setIdentitySenders(senders) {
+          self.setIdentitySenders(senders);
         },
 
         /**
@@ -270,6 +314,123 @@ var imapMetadata = class extends ExtensionAPI {
       "/private/vendor/tmail/identities",
       (response) => this.parseIdentitiesResponse(response)
     );
+  }
+
+  /**
+   * Reads the settings with X-TMAIL-SETTINGS-GET, and the team mailboxes
+   * with a LIST of the #TeamMailbox namespace, on one connection:
+   * { settings: { key: value or null }, readOnly: [keys], teamMailboxes: [names] }.
+   */
+  async fetchTwakeSettings(server) {
+    const [get, list] = await this.runRawImap(server, {
+      xTmail: ["X-TMAIL-SETTINGS"],
+      steps: [{ parts: ["X-TMAIL-SETTINGS-GET"] }, { parts: ['LIST "" "#TeamMailbox*"'] }],
+    });
+    if (get.status !== "OK") {
+      throw new Error("X-TMAIL-SETTINGS-GET failed: " + get.line);
+    }
+    const settings = {};
+    const readOnly = [];
+    for (const line of get.untagged) {
+      if (!/^\* X-TMAIL-SETTINGS /i.test(line)) continue;
+      const [key, value, access] = this.parseTmailValues(line, "X-TMAIL-SETTINGS");
+      if (!key) throw new Error("Unreadable X-TMAIL-SETTINGS response");
+      settings[key] = value;
+      if (String(access).toUpperCase() === "READ-ONLY") readOnly.push(key);
+    }
+    // Without team mailboxes, a server may refuse the namespace: none.
+    // The team mailboxes are the children of #TeamMailbox, whatever the
+    // delimiter: "name" (in the user's domain) or "name@domain".
+    const teamMailboxes = list.status !== "OK" ? [] : list.untagged
+      .map(line => this.parseListedMailbox(line))
+      .filter(listed => listed && listed.delimiter && listed.name.startsWith("#TeamMailbox" + listed.delimiter))
+      .map(listed => ({ ...listed, name: listed.name.slice("#TeamMailbox".length + 1) }))
+      .filter(listed => listed.name && !listed.name.includes(listed.delimiter))
+      .map(listed => listed.name);
+    return { settings, readOnly, teamMailboxes };
+  }
+
+  /**
+   * The { delimiter, name } of a "* LIST (flags) delimiter name" response,
+   * null for another response.
+   */
+  parseListedMailbox(response) {
+    const malformed = () => new Error("Unreadable LIST response");
+    const { take, string } = this.scanner(response, malformed);
+    if (!take(/\* LIST \([^)]*\) /iy)) return null;
+    const delimiter = string();
+    const name = string();
+    return name === null ? null : { delimiter, name: this.utf8(name) };
+  }
+
+
+  setIdentityReturnReceipt(identity, request) {
+    // Without its own preferences, an identity follows the global ones.
+    if (!identity.getBoolAttribute("use_custom_prefs")) {
+      const accountManager = Cc["@mozilla.org/messenger/account-manager;1"].getService(Ci.nsIMsgAccountManager);
+      for (const server of accountManager.getServersForIdentity(identity)) {
+        server.setIntValue("incorporate_return_receipt", Services.prefs.getIntPref("mail.incorporate.return_receipt", 0));
+        server.setBoolValue("mdn_report_enabled", Services.prefs.getBoolPref("mail.mdn.report.enabled", true));
+        for (const name of ["not_in_to_cc", "outside_domain", "other"]) {
+          server.setIntValue(`mdn_${name}`, Services.prefs.getIntPref(`mail.mdn.report.${name}`, 2));
+        }
+      }
+      identity.setBoolAttribute("use_custom_prefs", true);
+    }
+    identity.setBoolAttribute("request_return_receipt_on", request);
+  }
+
+  /**
+   * Adds the Sender header of the identity a compose window sends from,
+   * when the compose window sends (compose-send-message).
+   */
+  setIdentitySenders(senders) {
+    this.senders = new Map(Object.entries(senders || {}).map(([identityId, sender]) => [identityId, this.mailbox(sender)]));
+    if (this.composeListenerId || !this.senders.size) return;
+    this.composeListenerId = `${this.extensionId}-team-sender`;
+    this.composeWindows = new Map();
+    ExtensionSupport.registerWindowListener(this.composeListenerId, {
+      chromeURLs: ["chrome://messenger/content/messengercompose/messengercompose.xhtml"],
+      onLoadWindow: win => {
+        const onSend = () => this.addSender(win);
+        win.addEventListener("compose-send-message", onSend);
+        this.composeWindows.set(win, onSend);
+      },
+      onUnloadWindow: win => this.composeWindows.delete(win),
+    });
+  }
+
+  /**
+   * The { name, email } of an address header, checked: Sender is an address
+   * header, that Thunderbird encodes itself.
+   */
+  mailbox({ name, email }) {
+    if (/[\s<>,;"]/.test(email) || !/^[^@]+@[^@]+$/.test(email)) {
+      throw new ExtensionError(`Invalid address: ${email}`);
+    }
+    return { name: String(name || "").replace(/[\r\n]+/g, " ").trim(), email };
+  }
+
+  addSender(win) {
+    const fields = win.gMsgCompose?.compFields;
+    const identity = win.gCurrentIdentity;
+    if (!fields || !identity) return;
+    const sender = this.senders.get(identity.key);
+    if (sender) {
+      fields.setAddressingHeader("Sender", [MailServices.headerParser.makeMailboxObject(sender.name, sender.email)]);
+    } else {
+      fields.deleteHeader("Sender");
+    }
+  }
+
+  close() {
+    if (this.composeListenerId) {
+      ExtensionSupport.unregisterWindowListener(this.composeListenerId);
+      for (const [win, onSend] of this.composeWindows) {
+        win.removeEventListener("compose-send-message", onSend);
+      }
+      this.composeListenerId = null;
+    }
   }
 
   /**

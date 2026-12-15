@@ -6,6 +6,7 @@ A Thunderbird extension that brings Twake Mail features to Thunderbird. The firs
 
 - **Label sync**: Labels from the Twake Mail server appear as Thunderbird tags; a tag created in Thunderbird becomes a Twake Mail label
 - **Identity sync (read-only)**: Custom identities (display name, email, HTML signature, reply-to, BCC) are pulled from the server and applied to Thunderbird identities
+- **Settings sync (read-only)**: Twake Mail settings (read receipts, remote content, sending anonymously from team mailboxes) apply to Thunderbird
 - **Native integration**: Uses Thunderbird's built-in tag and identity UIs
 - **Auto-sync**: Configurable automatic synchronization on startup and at regular intervals
 - **Multi-account**: Supports multiple IMAP accounts simultaneously
@@ -60,6 +61,26 @@ offer the extension are left alone.
 The tags that were in Thunderbird before are pushed the same way at each sync: those of no server label (the tags of a
 label made from Thunderbird go to every account) whose name no server label has. A same-named tag is taken for a
 leftover of an older sync, and replaced by the tag of the label.
+
+### Settings
+
+The settings of each account are read with the `X-TMAIL-SETTINGS` IMAP extension of tmail-backend
+(`X-TMAIL-SETTINGS-GET`), and applied one way: they are changed in Twake Mail.
+
+| Twake Mail setting | In Thunderbird |
+|---|---|
+| `read.receipts.always` | "Request a return receipt" by default on each identity of the account (the identity then uses its own receipt preferences, copied from the global ones) |
+| `display.remote.images` | Remote content shown or blocked (`mailnews.message_display.disable_remote_image`). One preference for every account: blocked when one account blocks it |
+| `team-mailbox.send.anonymously` | When off, a message sent from a team mailbox identity has a `Sender` header naming the user, like in Twake Mail |
+
+A setting the server does not hold leaves the Thunderbird preference alone; `team-mailbox.send.anonymously` is then off,
+as in Twake Mail. The other settings of Twake Mail (`language`, `appearance.theme`, `display.sender.priority`,
+`sentry.user-opt-in`, `ai.label-categorization.enabled`, ...) have no Thunderbird counterpart or would change Thunderbird
+as a whole, and are not applied.
+
+An identity is a team mailbox's when the account lists its mailbox under `#TeamMailbox` (`LIST "" "#TeamMailbox*"`,
+whatever the delimiter): `#TeamMailbox.name` for `name@domain`, `domain` being the user's, or
+`#TeamMailbox/name@domain`. The senders are saved, so they apply from startup, before the first sync.
 
 ### Identities
 

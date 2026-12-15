@@ -356,7 +356,7 @@ test("reports network failures as a short sentence, not the raw XPCOM error", as
   refused.fetchLabelsViaMetadata = async () => { throw xpcom("NS_ERROR_CONNECTION_REFUSED", 0x804b000d); };
   refused.fetchIdentitiesViaMetadata = refused.fetchLabelsViaMetadata;
   scope.ExtensionCommon = { EventManager: class { api() { return {}; } } };
-  const { imapMetadata } = refused.getAPI({});
+  const { imapMetadata } = refused.getAPI({ extension: { id: "twake@example.com" }, callOnClose() {} });
   assert.equal((await imapMetadata.getLabels("account2")).error, "cannot connect to the server");
   assert.equal((await imapMetadata.getIdentities("account2")).error, "cannot connect to the server");
 
@@ -547,4 +547,68 @@ test("does not send Twake Mail commands to a server without the extensions", asy
   { writes, fetch: "createLabelsOnServer", args: [[{ displayName: "Work", keyword: "work" }]] }).catch(e => e);
   assert.equal(refused.unsupported, true);
   assert.ok(!writes.some(write => write.command.includes("X-TMAIL-LABEL-CREATE")));
+});
+
+test("reads the settings and the team mailboxes on one connection", async () => {
+  const writes = [];
+  const result = await fakeImap("* OK JAMES IMAP4rev1 Server ready.", tmailExtensions((tag, command) => {
+    if (command === "X-TMAIL-SETTINGS-GET") {
+      return [
+        '* X-TMAIL-SETTINGS "language" "en" READ-ONLY',
+        '* X-TMAIL-SETTINGS "read.receipts.always" "true" READ-WRITE',
+        `* X-TMAIL-SETTINGS "signature" {7}\r\n${bytes("Équipe")} READ-WRITE`,
+        '* X-TMAIL-SETTINGS "cleared" NIL READ-WRITE',
+        `${tag} OK done`,
+      ];
+    }
+    if (command.startsWith("LIST")) {
+      return [
+        '* LIST (\\HasChildren) "." "#TeamMailbox.marketing"',
+        '* LIST (\\HasChildren) "." #TeamMailbox.sales',
+        '* LIST (\\HasNoChildren) "." "#TeamMailbox.sales.INBOX"',
+        '* LIST (\\HasChildren) "/" "#TeamMailbox/support@other.example"',
+        '* LIST (\\HasNoChildren) "/" "#TeamMailbox/support@other.example/Sent"',
+        '* LIST (\\Noselect) "." "#TeamMailbox"',
+        `${tag} OK done`,
+      ];
+    }
+    return null;
+  }), { writes, fetch: "fetchTwakeSettings" });
+  assert.deepEqual(writes.slice(1).map(write => write.command),
+    ["A2 CAPABILITY", "A3 ENABLE UTF8=ACCEPT X-TMAIL", "A4 X-TMAIL-SETTINGS-GET", 'A5 LIST "" "#TeamMailbox*"', "A6 LOGOUT"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    settings: { "language": "en", "read.receipts.always": "true", "signature": "Équipe", "cleared": null },
+    readOnly: ["language"],
+    teamMailboxes: ["marketing", "sales", "support@other.example"],
+  });
+
+  // A refused LIST: no team mailbox; a refused GET: an error
+  const noTeams = await fakeImap("* OK ready", tmailExtensions((tag, command) =>
+    command.startsWith("LIST") ? [`${tag} NO no such namespace`] : null), { fetch: "fetchTwakeSettings" });
+  assert.deepEqual([...noTeams.teamMailboxes], []);
+  await assert.rejects(fakeImap("* OK ready", tmailExtensions((tag, command) =>
+    command.startsWith("X-TMAIL-SETTINGS") ? [`${tag} NO busy`] : null), { fetch: "fetchTwakeSettings" }), /X-TMAIL-SETTINGS-GET failed/);
+});
+
+test("checks the address of a Sender", () => {
+  assert.deepEqual({ ...api.mailbox({ name: "Élise\r\nX", email: "elise@example.com" }) }, { name: "Élise X", email: "elise@example.com" });
+  assert.deepEqual({ ...api.mailbox({ email: "bob@example.com" }) }, { name: "", email: "bob@example.com" });
+  scope.ExtensionError = Error;
+  assert.throws(() => api.mailbox({ name: "x", email: "a@b>\r\nBcc: c@d" }), /Invalid address/);
+  assert.throws(() => api.mailbox({ name: "x", email: "nobody" }), /Invalid address/);
+});
+
+test("adds the Sender of the identity a compose window sends from, and only that one", () => {
+  const sender = new scope.imapMetadata();
+  sender.senders = new Map([["id2", { name: "Alice", email: "alice@example.com" }]]);
+  scope.MailServices = { headerParser: { makeMailboxObject: (name, email) => ({ name, email }) } };
+  const headers = new Map([["sender", "stale"]]);
+  const fields = {
+    setAddressingHeader: (name, addresses) => headers.set(name.toLowerCase(), JSON.stringify(addresses)),
+    deleteHeader: name => headers.delete(name.toLowerCase()),
+  };
+  sender.addSender({ gMsgCompose: { compFields: fields }, gCurrentIdentity: { key: "id2" } });
+  assert.equal(headers.get("sender"), '[{"name":"Alice","email":"alice@example.com"}]');
+  sender.addSender({ gMsgCompose: { compFields: fields }, gCurrentIdentity: { key: "id1" } });
+  assert.equal(headers.has("sender"), false);
 });

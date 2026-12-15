@@ -43,6 +43,7 @@
       "src/core/constants.js",
       "src/core/label-sync.js",
       "src/core/identity-sync.js",
+      "src/core/settings-sync.js",
       "src/background.js"
     ]
   },

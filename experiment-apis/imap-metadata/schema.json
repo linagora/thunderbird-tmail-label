@@ -208,6 +208,49 @@
         ]
       },
       {
+        "name": "getTwakeSettings",
+        "type": "function",
+        "description": "Read the Twake Mail settings of an account (X-TMAIL-SETTINGS-GET) and the names of its team mailboxes.",
+        "async": true,
+        "parameters": [{ "name": "accountId", "type": "string" }]
+      },
+      {
+        "name": "setIdentityReturnReceipt",
+        "type": "function",
+        "description": "Whether Thunderbird requests a read receipt by default for the messages of an identity.",
+        "async": true,
+        "parameters": [
+          { "name": "identityId", "type": "string" },
+          { "name": "request", "type": "boolean" }
+        ]
+      },
+      {
+        "name": "setRemoteContentBlocked",
+        "type": "function",
+        "description": "Whether Thunderbird blocks the remote content of messages, for every account.",
+        "async": true,
+        "parameters": [{ "name": "blocked", "type": "boolean" }]
+      },
+      {
+        "name": "setIdentitySenders",
+        "type": "function",
+        "description": "The Sender header of the messages sent from identities, by identity id; it replaces the previous ones.",
+        "async": true,
+        "parameters": [
+          {
+            "name": "senders",
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string", "optional": true },
+                "email": { "type": "string" }
+              }
+            }
+          }
+        ]
+      },
+      {
         "name": "createLabels",
         "type": "function",
         "description": "Create labels on the Twake Mail server of an account (X-TMAIL-LABEL-CREATE), on one connection.",
