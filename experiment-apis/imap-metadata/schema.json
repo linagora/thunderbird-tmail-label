@@ -251,6 +251,16 @@
         ]
       },
       {
+        "name": "autocomplete",
+        "type": "function",
+        "description": "The contacts of an account matching a text, from the Twake Mail autocomplete (X-TMAIL-AUTOCOMPLETE).",
+        "async": true,
+        "parameters": [
+          { "name": "accountId", "type": "string" },
+          { "name": "text", "type": "string" }
+        ]
+      },
+      {
         "name": "createLabels",
         "type": "function",
         "description": "Create labels on the Twake Mail server of an account (X-TMAIL-LABEL-CREATE), on one connection.",

@@ -7,6 +7,7 @@ A Thunderbird extension that brings Twake Mail features to Thunderbird. The firs
 - **Label sync**: Labels from the Twake Mail server appear as Thunderbird tags; a tag created in Thunderbird becomes a Twake Mail label
 - **Identity sync (read-only)**: Custom identities (display name, email, HTML signature, reply-to, BCC) are pulled from the server and applied to Thunderbird identities
 - **Settings sync (read-only)**: Twake Mail settings (read receipts, remote content, sending anonymously from team mailboxes) apply to Thunderbird
+- **Autocomplete**: Recipients are completed from Twake Mail contacts, through a "Twake Mail" address book
 - **Native integration**: Uses Thunderbird's built-in tag and identity UIs
 - **Auto-sync**: Configurable automatic synchronization on startup and at regular intervals
 - **Multi-account**: Supports multiple IMAP accounts simultaneously
@@ -81,6 +82,14 @@ as a whole, and are not applied.
 An identity is a team mailbox's when the account lists its mailbox under `#TeamMailbox` (`LIST "" "#TeamMailbox*"`,
 whatever the delimiter): `#TeamMailbox.name` for `name@domain`, `domain` being the user's, or
 `#TeamMailbox/name@domain`. The senders are saved, so they apply from startup, before the first sync.
+
+### Autocomplete
+
+The extension adds a "Twake Mail" address book (`addressBooks.provider`) with no card of its own: when Thunderbird
+completes a recipient, it asks the Twake Mail autocomplete of every account whose server offers it, with the
+`X-TMAIL-AUTOCOMPLETE` IMAP extension of tmail-backend, from 2 characters typed, once the user pauses typing for
+300 ms (each search opens an IMAP connection per account). The search text is never logged, even
+with the IMAP trace on.
 
 ### Identities
 

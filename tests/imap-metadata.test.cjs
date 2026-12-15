@@ -612,3 +612,27 @@ test("adds the Sender of the identity a compose window sends from, and only that
   sender.addSender({ gMsgCompose: { compFields: fields }, gCurrentIdentity: { key: "id1" } });
   assert.equal(headers.has("sender"), false);
 });
+
+test("asks the autocomplete, without logging what the user types", async () => {
+  const writes = [];
+  const contacts = await fakeImap("* OK ready", tmailExtensions((tag, command) => command.startsWith("X-TMAIL-AUTOCOMPLETE") ? [
+    '* X-TMAIL-AUTOCOMPLETE "Bob" "bob@example.com"',
+    `* X-TMAIL-AUTOCOMPLETE {6}\r\n${bytes("Élise")} "elise@example.com"`,
+    '* X-TMAIL-AUTOCOMPLETE NIL "boris@example.com"',
+    `${tag} OK done`,
+  ] : null), { writes, fetch: "fetchAutocomplete", args: ["bé"] });
+  assert.equal(writes.at(-2).command, `A4 X-TMAIL-AUTOCOMPLETE {3}${bytes("bé")}`);
+  assert.deepEqual(JSON.parse(JSON.stringify(contacts)), [
+    { name: "Bob", email: "bob@example.com" }, { name: "Élise", email: "elise@example.com" }, { email: "boris@example.com" },
+  ]);
+
+  const logs = [];
+  scope.console.log = (...args) => logs.push(args.join(" "));
+  try {
+    await fakeImap("* OK ready", tmailExtensions(() => null), { trace: true, fetch: "fetchAutocomplete", args: ["secret-search"] });
+  } finally {
+    scope.console.log = () => {};
+  }
+  assert.ok(logs.some(line => line.includes("X-TMAIL-AUTOCOMPLETE <text>")));
+  assert.ok(!logs.some(line => line.includes("secret-search")));
+});

@@ -184,6 +184,20 @@ var imapMetadata = class extends ExtensionAPI {
         },
 
         /**
+         * The contacts of an account matching `text`, from the Twake Mail
+         * autocomplete (X-TMAIL-AUTOCOMPLETE): [{ name, email }].
+         */
+        async autocomplete(accountId, text) {
+          try {
+            const { server } = self.getServerAndFolder(accountId, "INBOX");
+            return { success: true, contacts: await self.fetchAutocomplete(server, text) };
+          } catch (error) {
+            console.error("Twake Mail: autocomplete error", error);
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+          }
+        },
+
+        /**
          * Create labels on the Twake Mail server of an account
          * (X-TMAIL-LABEL-CREATE), on one connection: one result per label.
          */
@@ -314,6 +328,26 @@ var imapMetadata = class extends ExtensionAPI {
       "/private/vendor/tmail/identities",
       (response) => this.parseIdentitiesResponse(response)
     );
+  }
+
+  /**
+   * * X-TMAIL-AUTOCOMPLETE name address, for each contact matching `text`.
+   */
+  async fetchAutocomplete(server, text) {
+    const [result] = await this.runRawImap(server, {
+      xTmail: ["X-TMAIL-AUTOCOMPLETE"],
+      steps: [{ parts: this.commandParts("X-TMAIL-AUTOCOMPLETE", [text]), shown: "X-TMAIL-AUTOCOMPLETE <text>" }],
+    });
+    if (result.status !== "OK") {
+      throw new Error("X-TMAIL-AUTOCOMPLETE failed: " + result.line);
+    }
+    return result.untagged
+      .filter(line => /^\* X-TMAIL-AUTOCOMPLETE /i.test(line))
+      .map(line => {
+        const [name, email] = this.parseTmailValues(line, "X-TMAIL-AUTOCOMPLETE");
+        if (!email) throw new Error("Unreadable X-TMAIL-AUTOCOMPLETE response");
+        return name ? { name, email } : { email };
+      });
   }
 
   /**

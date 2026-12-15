@@ -53,6 +53,7 @@ async function init() {
   await LabelSyncService.init();
   await IdentitySyncService.init();
   await SettingsSyncService.init();
+  AutocompleteService.init();
 
   // Load settings
   const settings = await loadSettings();
