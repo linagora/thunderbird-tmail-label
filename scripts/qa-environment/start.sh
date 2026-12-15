@@ -32,13 +32,12 @@ echo "==> tmail-backend ($TMAIL_IMAGE)"
 openssl genrsa -out "$RUN/james/jwt_privatekey" 2048 2>/dev/null
 openssl rsa -in "$RUN/james/jwt_privatekey" -pubout -out "$RUN/james/jwt_publickey" 2>/dev/null
 # IMAP authentication without TLS (the image refuses it by default): Thunderbird reaches it in clear, on its network.
-# The Twake Mail IMAP extensions are enabled on every IMAP server.
+# The Twake Mail IMAP extensions are enabled on every IMAP server (TMailImapPackage brings X-TMAIL-SETTINGS).
 docker run --rm --entrypoint cat "$TMAIL_IMAGE" /root/conf/imapserver.xml \
   | sed -e 's#<plainAuthDisallowed>true</plainAuthDisallowed>#<plainAuthDisallowed>false</plainAuthDisallowed>#' \
         -e '/<imapPackages>/d' \
         -e 's#</imapserver>#<imapPackages>com.linagora.tmail.imap.TMailImapPackage</imapPackages>\
 <imapPackages>com.linagora.tmail.imap.label.TMailLabelImapPackage</imapPackages>\
-<imapPackages>com.linagora.tmail.imap.settings.TMailSettingsImapPackage</imapPackages>\
 <imapPackages>com.linagora.tmail.imap.autocomplete.TMailAutocompleteImapPackage</imapPackages>\
 </imapserver>#' > "$RUN/james/imapserver.xml"
 chmod 644 "$RUN/james/"*
