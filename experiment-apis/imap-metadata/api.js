@@ -140,6 +140,21 @@ var imapMetadata = class extends ExtensionAPI {
         },
 
         /**
+         * Create labels on the Twake Mail server of an account
+         * (X-TMAIL-LABEL-CREATE), on one connection: one result per label.
+         */
+        async createLabels(accountId, labels) {
+          try {
+            const { server } = self.getServerAndFolder(accountId, "INBOX");
+            const results = await self.createLabelsOnServer(server, labels);
+            return { success: true, results };
+          } catch (error) {
+            console.error("Twake Mail: createLabels error", error);
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+          }
+        },
+
+        /**
          * Test if an account supports TMail METADATA labels
          */
         async testConnection(accountId) {
@@ -258,10 +273,61 @@ var imapMetadata = class extends ExtensionAPI {
   }
 
   /**
+   * Creates labels with X-TMAIL-LABEL-CREATE: for each, { success, label }
+   * or { success: false, error, exists } (`exists`: the keyword already has
+   * a label).
+   */
+  async createLabelsOnServer(server, labels) {
+    const results = await this.runRawImap(server, {
+      xTmail: ["X-TMAIL-LABEL"],
+      steps: labels.map(label => ({
+        parts: this.commandParts("X-TMAIL-LABEL-CREATE",
+          [label.displayName, label.color || null, label.keyword || null, label.description || null]),
+      })),
+    });
+    return results.map(result => {
+      if (result.status !== "OK") {
+        return { success: false, error: result.line, exists: result.status === "NO" && /already exists/i.test(result.line) };
+      }
+      const created = result.untagged.find(line => /^\* X-TMAIL-LABEL /i.test(line));
+      return created ? { success: true, label: this.parseTmailLabel(created) } : { success: false, error: "No label returned" };
+    });
+  }
+
+  /**
    * Fetch metadata via raw IMAP socket — sends GETMETADATA and parses lines
    * with the provided parseFn.
    */
   async fetchMetadataViaRawImap(server, folder, metadataPath, parseFn) {
+    const [result] = await this.runRawImap(server, {
+      requireMetadata: true,
+      steps: [{ parts: [`GETMETADATA "INBOX" (DEPTH infinity) ${metadataPath}`] }],
+    });
+    if (result.status === "BAD") {
+      // BAD: the command is unknown, the server is not Twake Mail.
+      throw this.unsupported("GETMETADATA not supported: " + result.line);
+    }
+    if (result.status !== "OK") {
+      throw new Error("GETMETADATA failed: " + result.line);
+    }
+    return result.untagged.filter(line => line.startsWith("* METADATA")).flatMap(line => parseFn(line));
+  }
+
+  /**
+   * Runs `options.steps` on a raw IMAP connection, once authenticated: each
+   * step is a command, `parts` its text split where the server must answer
+   * "+" before a literal. Resolves with one result per step: its tagged
+   * status (OK, NO or BAD), that line, and the untagged responses it got.
+   * A step that fails does not stop the next ones.
+   *
+   * `options.requireMetadata`: the server must announce METADATA.
+   * `options.xTmail`: the Twake Mail IMAP extensions the steps use, eg
+   * ["X-TMAIL-LABEL"]: the server must announce them, and they are enabled
+   * (ENABLE X-TMAIL) before the steps.
+   */
+  async runRawImap(server, options) {
+    const steps = options.steps || [];
+    const xTmail = options.xTmail || null;
     const host = this.hostOf(server);
     if (!host) {
       throw new Error(`No IMAP host name for account ${server.key}`);
@@ -314,13 +380,17 @@ var imapMetadata = class extends ExtensionAPI {
 
         const trace = this.traceEnabled();
         let commandTag = 0;
-        let loginContinuations = [];
+        // Parts of the command in progress the server must ask for with "+"
+        let continuations = [];
         let capabilities = null;
         // Capabilities the server announces once authenticated.
         let authenticatedCapabilities = null;
         let state = "greeting";
         let responseBuffer = "";
-        const items = [];
+        const results = [];
+        let stepIndex = 0;
+        let stepUntagged = [];
+        let enabled = [];
 
         // Bytes not written yet: the stream is non-blocking, so write() can
         // take part of them, or none while the TLS handshake runs.
@@ -366,7 +436,7 @@ var imapMetadata = class extends ExtensionAPI {
             return;
           }
           // Parts after the first are literals, sent on the server's "+".
-          loginContinuations = loginParts.slice(1);
+          continuations = loginParts.slice(1);
           state = "login";
           sendCommand(loginParts[0], "LOGIN <redacted>");
         };
@@ -386,24 +456,47 @@ var imapMetadata = class extends ExtensionAPI {
         };
 
         const authenticated = (announced) => {
-          if (announced && !announced.includes("METADATA") && !announced.includes("METADATA-SERVER")) {
+          if (options.requireMetadata && announced && !announced.includes("METADATA") && !announced.includes("METADATA-SERVER")) {
             fail(this.unsupported("The server does not support IMAP METADATA"));
             return;
           }
-          const known = announced || capabilities;
+          const known = announced || capabilities || [];
+          if (xTmail) {
+            const missing = ["ENABLE", "X-TMAIL", ...xTmail].filter(capability => !known.includes(capability));
+            if (missing.length) {
+              fail(this.unsupported("The server does not offer the Twake Mail IMAP extensions: " + missing.join(" ")));
+              return;
+            }
+          }
+          const toEnable = [];
           // Without UTF8=ACCEPT (RFC 6855), tmail-backend replaces the
           // non-ASCII characters of quoted values with "?".
-          if (known && known.includes("ENABLE") && known.includes("UTF8=ACCEPT")) {
+          if (known.includes("ENABLE") && known.includes("UTF8=ACCEPT")) {
+            toEnable.push("UTF8=ACCEPT");
+          }
+          // The Twake Mail commands are refused until X-TMAIL is enabled.
+          if (xTmail) {
+            toEnable.push("X-TMAIL");
+          }
+          if (toEnable.length) {
             state = "enable";
-            sendCommand("ENABLE UTF8=ACCEPT");
+            sendCommand(`ENABLE ${toEnable.join(" ")}`);
             return;
           }
-          getMetadata();
+          nextStep();
         };
 
-        const getMetadata = () => {
-          state = "getmetadata";
-          sendCommand(`GETMETADATA "INBOX" (DEPTH infinity) ${metadataPath}`);
+        const nextStep = () => {
+          if (stepIndex >= steps.length) {
+            state = "logout";
+            sendCommand("LOGOUT");
+            return;
+          }
+          const step = steps[stepIndex];
+          state = "step";
+          stepUntagged = [];
+          continuations = step.parts.slice(1);
+          sendCommand(step.parts[0], step.shown || step.parts[0]);
         };
 
         // Upgrades the connection after the server's OK to STARTTLS. Reading
@@ -489,8 +582,8 @@ var imapMetadata = class extends ExtensionAPI {
                   if (line.startsWith("* ") && this.parseCapabilities(line)) {
                     // Sent before the OK to LOGIN: these are the authenticated ones
                     authenticatedCapabilities = this.parseCapabilities(line);
-                  } else if (line.startsWith("+") && loginContinuations.length) {
-                    send(loginContinuations.shift(), "<redacted>");
+                  } else if (line.startsWith("+") && continuations.length) {
+                    send(continuations.shift(), "<redacted>");
                   } else if (line.match(/^A\d+ OK/)) {
                     afterLogin(line);
                   } else if (line.match(/^A\d+ (NO|BAD)/)) {
@@ -507,30 +600,32 @@ var imapMetadata = class extends ExtensionAPI {
                     authenticated(null);
                   }
                 } else if (state === "enable") {
-                  // A refused ENABLE only costs the non-ASCII characters.
-                  if (line.match(/^A\d+ (OK|NO|BAD)/)) {
-                    getMetadata();
+                  const announcedEnabled = line.match(/^\* ENABLED(.*)$/i);
+                  if (announcedEnabled) {
+                    enabled.push(...announcedEnabled[1].trim().toUpperCase().split(/\s+/));
+                  } else if (line.match(/^A\d+ (OK|NO|BAD)/)) {
+                    // A refused UTF8=ACCEPT only costs the non-ASCII characters;
+                    // the Twake Mail commands need X-TMAIL.
+                    if (xTmail && !enabled.includes("X-TMAIL")) {
+                      fail(this.unsupported("The server did not enable X-TMAIL: " + line));
+                      return;
+                    }
+                    nextStep();
                   }
-                } else if (state === "getmetadata") {
-                  if (line.startsWith("* METADATA")) {
-                    const parsed = parseFn(line);
-                    items.push(...parsed);
-                  } else if (line.match(/^A\d+ OK/)) {
-                    state = "logout";
-                    sendCommand("LOGOUT");
-                  } else if (line.match(/^A\d+ BAD/)) {
-                    // BAD: the command is unknown, the server is not Twake Mail.
-                    reject(this.unsupported("GETMETADATA not supported: " + line));
-                    cleanup();
-                    return;
-                  } else if (line.match(/^A\d+ NO/)) {
-                    reject(new Error("GETMETADATA failed: " + line));
-                    cleanup();
-                    return;
+                } else if (state === "step") {
+                  const tagged = line.match(/^A\d+ (OK|NO|BAD)\b/i);
+                  if (line.startsWith("+") && continuations.length) {
+                    send(continuations.shift(), "<literal>");
+                  } else if (tagged) {
+                    results.push({ status: tagged[1].toUpperCase(), line, untagged: stepUntagged });
+                    stepIndex++;
+                    nextStep();
+                  } else if (line.startsWith("* ")) {
+                    stepUntagged.push(line);
                   }
                 } else if (state === "logout") {
                   if (line.match(/^A\d+ OK/) || line.startsWith("* BYE")) {
-                    resolve(items);
+                    resolve(results);
                     cleanup();
                     return;
                   }
@@ -653,6 +748,34 @@ var imapMetadata = class extends ExtensionAPI {
       } else {
         parts.push(`${current} {${unescape(encodeURIComponent(value)).length}}`);
         current = value;
+      }
+    }
+    parts.push(current);
+    return parts;
+  }
+
+  /**
+   * A command whose arguments are `values`, split like loginParts: ASCII
+   * values are quoted strings, others (non-ASCII, line breaks) UTF-8
+   * literals; null is NIL.
+   */
+  commandParts(command, values) {
+    const parts = [];
+    let current = command;
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        current += " NIL";
+        continue;
+      }
+      const text = String(value);
+      if (text.includes("\0")) {
+        throw new Error("A value cannot contain NUL");
+      }
+      if (/^[\x20-\x7e]*$/.test(text)) {
+        current += ` "${text.replace(/[\\"]/g, "\\$&")}"`;
+      } else {
+        parts.push(`${current} {${unescape(encodeURIComponent(text)).length}}`);
+        current = text;
       }
     }
     parts.push(current);
@@ -812,8 +935,11 @@ var imapMetadata = class extends ExtensionAPI {
    * without values, has none. Throws on a malformed response, so that a
    * misread is reported instead of being taken as an empty list.
    */
-  parseMetadata(response) {
-    const malformed = () => new Error("Unreadable METADATA response");
+  /**
+   * Reads the values of an IMAP response one after the other: atoms, quoted
+   * strings or literals (their bytes, one character each), NIL being null.
+   */
+  scanner(response, malformed) {
     let pos = 0;
     const take = (regex) => {
       regex.lastIndex = pos;
@@ -835,13 +961,54 @@ var imapMetadata = class extends ExtensionAPI {
       if (match) return match[0].toUpperCase() === "NIL" ? null : match[0];
       throw malformed();
     };
-    const utf8 = (bytes) => {
-      try {
-        return decodeURIComponent(escape(bytes));
-      } catch (e) {
-        return bytes;
-      }
+    const atEnd = () => {
+      take(/ */y);
+      return pos >= response.length;
     };
+    return { take, string, atEnd };
+  }
+
+  utf8(bytes) {
+    try {
+      return decodeURIComponent(escape(bytes));
+    } catch (e) {
+      return bytes;
+    }
+  }
+
+  /**
+   * Values of an untagged "* NAME value ..." response of a Twake Mail IMAP
+   * extension, decoded from UTF-8, NIL being null. Throws on a malformed
+   * response.
+   */
+  parseTmailValues(response, name) {
+    const malformed = () => new Error(`Unreadable ${name} response`);
+    const { take, string, atEnd } = this.scanner(response, malformed);
+    if (!take(new RegExp(`\\* ${name}(?= |$)`, "iy"))) throw malformed();
+    const values = [];
+    while (!atEnd()) {
+      const value = string();
+      values.push(value === null ? null : this.utf8(value));
+    }
+    return values;
+  }
+
+  /**
+   * * X-TMAIL-LABEL id display-name color keyword description access
+   */
+  parseTmailLabel(response) {
+    const [id, displayName, color, keyword, description, access] = this.parseTmailValues(response, "X-TMAIL-LABEL");
+    if (!id || !displayName || !keyword) throw new Error("Unreadable X-TMAIL-LABEL response");
+    const label = { id, keyword, displayName, readOnly: String(access).toUpperCase() === "READ-ONLY" };
+    if (color) label.color = color;
+    if (description) label.description = description;
+    return label;
+  }
+
+  parseMetadata(response) {
+    const malformed = () => new Error("Unreadable METADATA response");
+    const { take, string } = this.scanner(response, malformed);
+    const utf8 = (bytes) => this.utf8(bytes);
 
     if (!take(/\* METADATA /iy)) throw malformed();
     string(); // mailbox

@@ -17,6 +17,8 @@ const labelsOf = account => NAMES.map((displayName, i) => ({
 function services(serverLabels) {
   const tags = new Map();
   const onDeleted = [];
+  const onCreated = [];
+  const created = [];
   const deleted = [];
   const browser = {
     storage: { local: { get: async () => ({}), set: async () => {} } },
@@ -25,8 +27,26 @@ function services(serverLabels) {
       getLabels: async id => ({ success: true, labels: serverLabels[id] }),
       putTag: async (key, name, color) => {
         key = key.toLowerCase();
+        const isNew = !tags.has(key);
         tags.set(key, { key, tag: name, color: (color || tags.get(key)?.color || "").toUpperCase() });
+        if (isNew) onCreated.forEach(listener => listener({ ...tags.get(key) }));
         return key;
+      },
+      // Like X-TMAIL-LABEL-CREATE: refused when the keyword already has a label
+      createLabels: async (id, labels) => {
+        if (!serverLabels[id]) return { success: false, unsupported: true, error: "no extension" };
+        return {
+          success: true,
+          results: labels.map(label => {
+            if (serverLabels[id].some(existing => existing.keyword === label.keyword)) {
+              return { success: false, exists: true, error: "NO A label already exists for this keyword." };
+            }
+            const createdLabel = { id: label.keyword, keyword: label.keyword, displayName: label.displayName, color: label.color };
+            serverLabels[id] = [...serverLabels[id], createdLabel];
+            created.push([id, label.keyword]);
+            return { success: true, label: createdLabel };
+          }),
+        };
       },
     },
     messages: {
@@ -38,6 +58,7 @@ function services(serverLabels) {
           onDeleted.forEach(listener => listener(key));
         },
         onDeleted: { addListener: listener => onDeleted.push(listener) },
+        onCreated: { addListener: listener => onCreated.push(listener) },
       },
     },
   };
@@ -45,7 +66,12 @@ function services(serverLabels) {
   vm.runInContext(`${load("core/constants.js")}
 ${load("core/label-sync.js")}
 this.LabelSyncService = LabelSyncService;`, scope);
-  return { labels: scope.LabelSyncService, tags, deleted };
+  // A tag the user creates in Thunderbird
+  const createTag = async (key, tag, color = "#00FF00") => {
+    tags.set(key, { key, tag, color });
+    await Promise.all(onCreated.map(listener => listener({ key, tag, color })));
+  };
+  return { labels: scope.LabelSyncService, tags, deleted, created, createTag };
 }
 
 test("same-named labels of several accounts each keep their own tag across syncs", async () => {
@@ -119,4 +145,28 @@ test("a label without colour gets a palette colour from its keyword, not used by
   tags.delete("x");
   await labels.syncAll();
   assert.equal(tags.get("long-kw").color, kept);
+});
+
+test("a tag created in Thunderbird becomes a label of every synced account, but not the tags the sync writes", async () => {
+  const server = { alice: labelsOf("alice"), bob: labelsOf("bob") };
+  const { labels, tags, deleted, created, createTag } = services(server);
+  await labels.init();
+  await labels.syncAll();
+  assert.deepEqual(created, [], "the tags of the server labels are not pushed back");
+
+  await createTag("urgent", "Urgent", "#FF0000");
+  assert.deepEqual(created, [["alice", "urgent"], ["bob", "urgent"]]);
+  assert.equal(server.alice.at(-1).displayName, "Urgent");
+  assert.equal(server.alice.at(-1).color, "#FF0000");
+
+  // Not pushed: the default tags, and keys that are not label ids
+  await createTag("$label1", "Important");
+  await createTag("&amk-quipe", "Équipe");
+  assert.equal(created.length, 2);
+
+  // The next sync maps it and keeps the tag
+  await labels.syncAll();
+  assert.deepEqual(deleted, []);
+  assert.equal(tags.get("urgent").tag, "Urgent");
+  assert.ok((await labels.getLabels("bob")).some(label => label.keyword === "urgent"));
 });

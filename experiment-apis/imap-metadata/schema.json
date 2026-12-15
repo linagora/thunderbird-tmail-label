@@ -208,6 +208,31 @@
         ]
       },
       {
+        "name": "createLabels",
+        "type": "function",
+        "description": "Create labels on the Twake Mail server of an account (X-TMAIL-LABEL-CREATE), on one connection.",
+        "async": true,
+        "parameters": [
+          {
+            "name": "accountId",
+            "type": "string"
+          },
+          {
+            "name": "labels",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "displayName": { "type": "string" },
+                "color": { "type": "string", "optional": true },
+                "keyword": { "type": "string", "optional": true, "description": "The keyword, which the label id derives from; the server picks one when absent" },
+                "description": { "type": "string", "optional": true }
+              }
+            }
+          }
+        ]
+      },
+      {
         "name": "testConnection",
         "type": "function",
         "description": "Test if an account supports TMail METADATA labels",

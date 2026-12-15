@@ -52,7 +52,7 @@ test("reports a failed metadata read instead of an empty list", async () => {
 // `proxy` is the nsIProxyInfo the proxy service resolves (null: direct),
 // `proxyStatus` its result code; the proxy given to createTransport and the
 // URI asked for are recorded in `writes`.
-function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetchLabelsViaMetadata", chunk = Infinity, proxy = null, proxyStatus = 0, ...account } = {}) {
+function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetchLabelsViaMetadata", args = [null], chunk = Infinity, proxy = null, proxyStatus = 0, ...account } = {}) {
   let buffer = `${greeting}\r\n`;
   let tls = false;
   let blockOnce = false;
@@ -154,7 +154,7 @@ function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetch
     prefs: { getBoolPref: (name, fallback) => name === "extensions.twake-mail.imap-trace" ? trace : fallback },
   };
   const server = { key: "server1", hostname: "imap.example.com", port: 143, username: "alice", password: "s3cret-pw", socketType: 0, ...account };
-  return api[fetch](server, null);
+  return api[fetch](server, ...args);
 }
 
 const LABEL = '* METADATA "INBOX" (/private/vendor/tmail/labels/l1/keyword "kw1" /private/vendor/tmail/labels/l1/displayname "Work")';
@@ -469,4 +469,82 @@ test("fails rather than connect directly when the proxy cannot carry IMAP or can
     /Cannot resolve the proxy/
   );
   assert.equal(writes.socketTypes, undefined, "no connection is opened");
+});
+
+// tmail-backend with the Twake Mail IMAP extensions: X-TMAIL-LABEL-CREATE
+// answers with the created label, NO when the keyword already has one.
+const TMAIL_CAPABILITIES = "IMAP4rev1 ENABLE METADATA UTF8=ACCEPT X-TMAIL X-TMAIL-LABEL X-TMAIL-SETTINGS X-TMAIL-AUTOCOMPLETE";
+function tmailExtensions(handle, capabilities = TMAIL_CAPABILITIES) {
+  return (tag, command) => {
+    if (command.startsWith("CAPABILITY")) return [`* CAPABILITY ${capabilities}`, `${tag} OK CAPABILITY completed.`];
+    if (command.startsWith("ENABLE")) {
+      const enabled = command.split(" ").slice(1).filter(name => capabilities.split(" ").includes(name));
+      return [`* ENABLED ${enabled.join(" ")}`, `${tag} OK ENABLE completed.`];
+    }
+    return handle(tag, command) || [`${tag} OK ${command.split(" ")[0]} completed.`];
+  };
+}
+
+test("writes command arguments as quoted strings, NIL, or UTF-8 literals", () => {
+  assert.deepEqual([...api.commandParts("X-TMAIL-LABEL-CREATE", ["Work", null, 'a "b" \\c'])],
+    ['X-TMAIL-LABEL-CREATE "Work" NIL "a \\"b\\" \\\\c"']);
+  assert.deepEqual([...api.commandParts("X-TMAIL-LABEL-CREATE", ["Équipe", "#FF0000", "line\r\nbreak"])],
+    ["X-TMAIL-LABEL-CREATE {7}", 'Équipe "#FF0000" {11}', "line\r\nbreak"]);
+  assert.throws(() => api.commandParts("X", ["a\0b"]), /NUL/);
+});
+
+test("reads an X-TMAIL-LABEL response, quoted, literal or NIL", () => {
+  const label = api.parseTmailLabel(`* X-TMAIL-LABEL "work" {7}\r\n${bytes("Équipe")} NIL "work" "desc" READ-WRITE`);
+  assert.deepEqual({ ...label }, { id: "work", keyword: "work", displayName: "Équipe", readOnly: false, description: "desc" });
+  const readOnly = api.parseTmailLabel('* X-TMAIL-LABEL "x" "X" "#00FF00" "kw" NIL READ-ONLY');
+  assert.deepEqual({ ...readOnly }, { id: "x", keyword: "kw", displayName: "X", readOnly: true, color: "#00FF00" });
+  assert.throws(() => api.parseTmailLabel("* X-TMAIL-LABELS foo"), /Unreadable/);
+  assert.throws(() => api.parseTmailLabel('* X-TMAIL-LABEL "x" "unterminated'), /Unreadable/);
+});
+
+test("creates labels on one connection, after enabling X-TMAIL", async () => {
+  const writes = [];
+  const results = await fakeImap("* OK JAMES IMAP4rev1 Server ready.", tmailExtensions((tag, command) => {
+    if (!command.startsWith("X-TMAIL-LABEL-CREATE")) return null;
+    if (command.includes('"taken"')) return [`${tag} NO A label already exists for this keyword.`];
+    if (command.includes('"bad#"')) return [`${tag} NO Something else.`];
+    const [, name, color, keyword] = command.match(/^X-TMAIL-LABEL-CREATE (\{\d+\}\r?\n?.*?|"[^"]*") (NIL|"[^"]*") (NIL|"[^"]*")/s);
+    return [`* X-TMAIL-LABEL ${keyword} ${name.startsWith("{") ? `"${name.replace(/^\{\d+\}/, "")}"` : name} ${color} ${keyword} NIL READ-WRITE`, `${tag} OK done`];
+  }), { writes, fetch: "createLabelsOnServer", args: [[
+    { displayName: "Work", color: "#FF0000", keyword: "work" },
+    { displayName: "Équipe", keyword: "equipe" },
+    { displayName: "Taken", keyword: "taken" },
+    { displayName: "Bad", keyword: "bad#" },
+  ]] });
+  assert.deepEqual(writes.slice(1).map(write => write.command), [
+    "A2 CAPABILITY",
+    "A3 ENABLE UTF8=ACCEPT X-TMAIL",
+    'A4 X-TMAIL-LABEL-CREATE "Work" "#FF0000" "work" NIL',
+    `A5 X-TMAIL-LABEL-CREATE {7}${bytes("Équipe")} NIL "equipe" NIL`,
+    'A6 X-TMAIL-LABEL-CREATE "Taken" NIL "taken" NIL',
+    'A7 X-TMAIL-LABEL-CREATE "Bad" NIL "bad#" NIL',
+    "A8 LOGOUT",
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(results)), [
+    { success: true, label: { id: "work", keyword: "work", displayName: "Work", readOnly: false, color: "#FF0000" } },
+    { success: true, label: { id: "equipe", keyword: "equipe", displayName: "Équipe", readOnly: false } },
+    { success: false, error: "A6 NO A label already exists for this keyword.", exists: true },
+    { success: false, error: "A7 NO Something else.", exists: false },
+  ]);
+});
+
+test("does not send Twake Mail commands to a server without the extensions", async () => {
+  for (const capabilities of ["IMAP4rev1 ENABLE METADATA", "IMAP4rev1 ENABLE X-TMAIL", "IMAP4rev1 X-TMAIL X-TMAIL-LABEL"]) {
+    const writes = [];
+    const error = await fakeImap("* OK ready", tmailExtensions(() => null, capabilities),
+      { writes, fetch: "createLabelsOnServer", args: [[{ displayName: "Work", keyword: "work" }]] }).catch(e => e);
+    assert.equal(error.unsupported, true, capabilities);
+    assert.ok(!writes.some(write => write.command.includes("X-TMAIL-LABEL-CREATE")), capabilities);
+  }
+  const writes = [];
+  const refused = await fakeImap("* OK ready", (tag, command) => command.startsWith("ENABLE")
+    ? [`${tag} OK nothing enabled`] : tmailExtensions(() => null)(tag, command),
+  { writes, fetch: "createLabelsOnServer", args: [[{ displayName: "Work", keyword: "work" }]] }).catch(e => e);
+  assert.equal(refused.unsupported, true);
+  assert.ok(!writes.some(write => write.command.includes("X-TMAIL-LABEL-CREATE")));
 });

@@ -17,6 +17,10 @@ const LabelSyncService = {
   // Label mapping: accountId -> { labelId -> { tmailLabel, tbTagKey } }
   _labelMap: new Map(),
 
+  // Keys of the tags the sync is writing, until they are mapped: their
+  // onCreated is not a tag created by the user.
+  _writingTagKeys: new Set(),
+
   /**
    * Initialize the sync service
    */
@@ -83,11 +87,80 @@ const LabelSyncService = {
   },
 
   /**
-   * Setup listeners for Thunderbird tag changes
-   * Labels are read-only: we only listen to keep the local mapping consistent
-   * when tags are removed externally. No writes are sent to the server.
+   * Whether a tag key can be the keyword of a Twake Mail label: the label id
+   * derives from it, so it must be a JMAP id. Thunderbird's default tags
+   * ($label1 to $label5) and the keys of non-ASCII names cannot.
+   */
+  isLabelKeyword(key) {
+    return /^[A-Za-z0-9_#-]{1,255}$/.test(key);
+  },
+
+  /**
+   * Creates the labels of `tags` on the Twake Mail server of an account, the
+   * tag key being the keyword, and maps them to their tag. A label that
+   * already exists for the keyword is not an error: the next sync maps it.
+   * Resolves with the created labels.
+   */
+  async _pushTags(accountId, tags) {
+    if (!tags.length) return [];
+    const result = await browser.imapMetadata.createLabels(accountId, tags.map(tag => ({
+      displayName: tag.tag,
+      color: tag.color || undefined,
+      keyword: tag.key,
+    })));
+    if (!result.success) {
+      throw new Error(result.error || "Could not create the labels");
+    }
+    if (!this._labelMap.has(accountId)) {
+      this._labelMap.set(accountId, new Map());
+    }
+    const accountLabels = this._labelMap.get(accountId);
+    const created = [];
+    const failures = [];
+    result.results.forEach((outcome, i) => {
+      if (outcome.success) {
+        accountLabels.set(outcome.label.id, { tmailLabel: outcome.label, tbTagKey: tags[i].key });
+        created.push(outcome.label);
+        console.log("Twake Mail: Created label", outcome.label.id, "for tag", tags[i].key);
+      } else if (!outcome.exists) {
+        failures.push(`${tags[i].tag}: ${outcome.error}`);
+      }
+    });
+    await this._saveState();
+    if (failures.length) {
+      throw new Error("Could not create the labels of " + failures.join("; "));
+    }
+    return created;
+  },
+
+  /**
+   * A tag created in Thunderbird becomes a label of every Twake Mail account
+   * (those whose labels the last sync read), unless it is the tag of a label
+   * the sync just wrote.
+   */
+  async _onTagCreated(tag) {
+    if (this._writingTagKeys.has(tag.key) || this._ownedTagKeys().has(tag.key)) return;
+    if (!this.isLabelKeyword(tag.key)) {
+      console.warn("Twake Mail: The tag cannot become a label, its key is not a valid keyword", tag.key);
+      return;
+    }
+    for (const accountId of this._labelMap.keys()) {
+      try {
+        await this._pushTags(accountId, [tag]);
+      } catch (error) {
+        console.error("Twake Mail: Failed to create the label of tag", tag.key, "on account", accountId, error);
+      }
+    }
+  },
+
+  /**
+   * Setup listeners for Thunderbird tag changes: a created tag becomes a
+   * label, a removed tag is forgotten so the next sync recreates it.
    */
   _setupTagListeners() {
+    if (browser.messages.tags.onCreated) {
+      browser.messages.tags.onCreated.addListener((tag) => this._onTagCreated(tag));
+    }
     if (browser.messages.tags.onDeleted) {
       browser.messages.tags.onDeleted.addListener((key) => {
         // Remove the local mapping entries so they get re-created on next sync
@@ -270,6 +343,7 @@ const LabelSyncService = {
     if (needsUpdate) {
       // Keep the colour of an existing tag unless the label sets one.
       const color = label.color || (existingTag ? undefined : this._paletteColor(tbTagKey, tbTagsByKey));
+      this._writingTagKeys.add(tbTagKey);
       try {
         await browser.imapMetadata.putTag(tbTagKey, label.displayName, color);
         tbTagsByKey.set(tbTagKey, {
@@ -284,11 +358,13 @@ const LabelSyncService = {
         );
       } catch (error) {
         console.error("Twake Mail: Failed to write tag", tbTagKey, error);
+        this._writingTagKeys.delete(tbTagKey);
         return;
       }
     }
 
     accountLabels.set(label.id, { tmailLabel: label, tbTagKey });
+    this._writingTagKeys.delete(tbTagKey);
   },
 
   /**

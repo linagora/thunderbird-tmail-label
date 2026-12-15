@@ -4,16 +4,15 @@ A Thunderbird extension that brings Twake Mail features to Thunderbird. The firs
 
 ## Features
 
-- **Label sync (read-only)**: Labels from the Twake Mail server appear as Thunderbird tags
+- **Label sync**: Labels from the Twake Mail server appear as Thunderbird tags; a tag created in Thunderbird becomes a Twake Mail label
 - **Identity sync (read-only)**: Custom identities (display name, email, HTML signature, reply-to, BCC) are pulled from the server and applied to Thunderbird identities
 - **Native integration**: Uses Thunderbird's built-in tag and identity UIs
 - **Auto-sync**: Configurable automatic synchronization on startup and at regular intervals
 - **Multi-account**: Supports multiple IMAP accounts simultaneously
 - **Calendar attachments (prototype)**: Attach local files, download embedded attachments and open Drive attachment links
 
-> **Note**: Labels and identities are read-only via IMAP METADATA. Creating or deleting them
-> must be done on the server side (e.g. via Twake Mail Admin). This extension only reads and
-> applies them to Thunderbird.
+> **Note**: Identities are read-only: they are edited in Twake Mail. Labels are created from
+> Thunderbird with the Twake Mail IMAP extensions; renaming or deleting them is done in Twake Mail.
 
 ## Requirements
 
@@ -51,6 +50,12 @@ Both features use IMAP METADATA (RFC 5464) with a `GETMETADATA "INBOX" (DEPTH in
 ```
 
 The extension creates Thunderbird tags whose key matches the Twake Mail keyword UUID. Since the IMAP keyword is shared between the two clients, tagging a message in either app is reflected in the other.
+
+A tag created in Thunderbird becomes a label of every Twake Mail account, with the tag key as keyword, through the
+`X-TMAIL-LABEL` IMAP extension of tmail-backend (`ENABLE X-TMAIL`, then `X-TMAIL-LABEL-CREATE name color keyword`).
+The label id derives from the keyword, so only tags whose key is made of letters, digits, `-`, `_` and `#` can become
+labels: not the default tags (`$label1` to `$label5`), nor tags whose name is not ASCII. Accounts whose server does not
+offer the extension are left alone.
 
 ### Identities
 
