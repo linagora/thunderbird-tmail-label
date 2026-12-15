@@ -57,6 +57,10 @@ The label id derives from the keyword, so only tags whose key is made of letters
 labels: not the default tags (`$label1` to `$label5`), nor tags whose name is not ASCII. Accounts whose server does not
 offer the extension are left alone.
 
+The tags that were in Thunderbird before are pushed the same way at each sync: those of no server label (the tags of a
+label made from Thunderbird go to every account) whose name no server label has. A same-named tag is taken for a
+leftover of an older sync, and replaced by the tag of the label.
+
 ### Identities
 
 ```

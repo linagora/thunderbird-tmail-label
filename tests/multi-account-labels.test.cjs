@@ -170,3 +170,64 @@ test("a tag created in Thunderbird becomes a label of every synced account, but 
   assert.equal(tags.get("urgent").tag, "Urgent");
   assert.ok((await labels.getLabels("bob")).some(label => label.keyword === "urgent"));
 });
+
+test("the Thunderbird tags a server lacks become its labels, before the sync reads them into tags", async () => {
+  const server = { alice: labelsOf("alice"), bob: labelsOf("bob"), legacy: null };
+  const { labels, tags, deleted, created } = services(server);
+  server.legacy = undefined;
+  tags.set("urgent", { key: "urgent", tag: "Urgent", color: "#FF0000" });
+  tags.set("$label1", { key: "$label1", tag: "Important", color: "#FF0000" });
+  tags.set("&amk-quipe", { key: "&amk-quipe", tag: "Équipe", color: "" });
+  // Same name as a server label: a leftover of an older sync, not pushed
+  tags.set("old-invoices", { key: "old-invoices", tag: "invoices", color: "" });
+  await labels.init();
+  await labels.syncAll();
+
+  // To every account, the tags of the server labels of the others excepted
+  assert.deepEqual(created, [["alice", "urgent"], ["bob", "urgent"]]);
+  assert.equal(tags.get("urgent").tag, "Urgent");
+  assert.ok(tags.has("$label1") && tags.has("&amk-quipe"));
+  assert.deepEqual(deleted, ["old-invoices"]);
+
+  await labels.syncAll();
+  assert.equal(created.length, 2, "pushed once");
+  assert.deepEqual(deleted, ["old-invoices"]);
+});
+
+test("a label deleted in Twake Mail is not created again, though another account keeps the tag", async () => {
+  const server = { alice: [], bob: [] };
+  const { labels, tags, created, createTag } = services(server);
+  await labels.init();
+  await labels.syncAll();
+  await createTag("foo", "Foo");
+  await labels.syncAll();
+  assert.deepEqual(created, [["alice", "foo"], ["bob", "foo"]]);
+
+  server.alice = server.alice.filter(label => label.keyword !== "foo");
+  await labels.syncAll();
+  await labels.syncAll();
+  assert.deepEqual(created, [["alice", "foo"], ["bob", "foo"]]);
+  assert.ok(tags.has("foo"), "bob's label keeps the tag");
+});
+
+test("the tags of Twake Mail labels are not pushed to another account, even unmapped", async () => {
+  const server = { alice: [], bob: [] };
+  const { labels, tags, created } = services(server);
+  // A reinstalled extension: the tags of alice's labels are left, unmapped
+  tags.set("0921aace-c830-4f44-8e4f-f037e461d16e", { key: "0921aace-c830-4f44-8e4f-f037e461d16e", tag: "Phoenix", color: "" });
+  await labels.init();
+  await labels.syncAll();
+  assert.deepEqual(created, []);
+});
+
+test("a tag created while a sync runs is kept", async () => {
+  const server = { alice: labelsOf("alice") };
+  const { labels, tags, deleted, createTag } = services(server);
+  await labels.init();
+  const sync = labels.syncAll();
+  await createTag("todo", "Todo");
+  await sync;
+  await labels.syncAll();
+  assert.deepEqual(deleted, []);
+  assert.equal(tags.get("todo").tag, "Todo");
+});

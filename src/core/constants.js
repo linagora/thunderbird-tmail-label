@@ -11,6 +11,8 @@ const TWAKE_MAIL = {
     LAST_SYNC: "lastSyncTime",
     LABEL_MAP: "labelMap",
     IDENTITY_MAP: "identityMap",
+    PUSHED_TAGS: "pushedTags",
+    TEAM_SENDERS: "teamSenders",
     SETTINGS: "settings",
   },
 
