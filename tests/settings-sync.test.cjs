@@ -1,0 +1,98 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const vm = require("node:vm");
+
+const load = file => readFileSync(`${__dirname}/../src/${file}`, "utf8");
+
+// Loads the settings sync against a fake Thunderbird: `servers` maps an
+// account to what getTwakeSettings answers, `identities` to its identities.
+function services(servers, identities, stored = {}) {
+  const calls = { receipts: [], remoteBlocked: [], senders: [] };
+  const browser = {
+    storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
+    imapMetadata: {
+      getImapAccounts: async () => Object.keys(servers).map(id => ({ id, name: id, username: `${id}@example.com` })),
+      getTwakeSettings: async id => servers[id],
+      setIdentityReturnReceipt: async (identityId, request) => calls.receipts.push([identityId, request]),
+      setRemoteContentBlocked: async blocked => calls.remoteBlocked.push(blocked),
+      setIdentitySenders: async senders => calls.senders.push(JSON.parse(JSON.stringify(senders))),
+    },
+    accounts: { get: async id => ({ id, identities: identities[id] || [] }) },
+  };
+  const scope = vm.createContext({ browser, console: { log() {}, warn() {}, error() {} } });
+  vm.runInContext(`${load("core/constants.js")}
+${load("core/settings-sync.js")}
+this.SettingsSyncService = SettingsSyncService;`, scope);
+  return { settings: scope.SettingsSyncService, calls, stored };
+}
+
+const ok = (settings, teamMailboxes = []) => ({ success: true, settings, readOnly: [], teamMailboxes });
+
+test("requests read receipts from the identities of the accounts that ask for them", async () => {
+  const { settings, calls } = services({
+    alice: ok({ "read.receipts.always": "true" }),
+    bob: ok({ "read.receipts.always": "false" }),
+    carol: ok({}),
+  }, {
+    alice: [{ id: "id1", email: "alice@example.com" }, { id: "id2", email: "alias@example.com" }],
+    bob: [{ id: "id3", email: "bob@example.com" }],
+    carol: [{ id: "id4", email: "carol@example.com" }],
+  });
+  await settings.syncAll();
+  assert.deepEqual(calls.receipts, [["id1", true], ["id2", true], ["id3", false]], "a setting the server lacks leaves the identity alone");
+});
+
+test("blocks remote content when one account does, and leaves it alone when none says", async () => {
+  for (const [values, expected] of [
+    [["true", "true"], [false]],
+    [["true", "false"], [true]],
+    [["true", undefined], [false]],
+    [[undefined, null], []],
+  ]) {
+    const { settings, calls } = services({
+      alice: ok({ "display.remote.images": values[0] }),
+      bob: ok({ "display.remote.images": values[1] }),
+    }, {});
+    await settings.syncAll();
+    assert.deepEqual(calls.remoteBlocked, expected, JSON.stringify(values));
+  }
+});
+
+test("a message sent from a team mailbox names the user in Sender, unless they send anonymously", async () => {
+  const identities = {
+    alice: [
+      { id: "id1", email: "alice@example.com", name: "Alice Liddell" },
+      { id: "id2", email: "Marketing@example.com", name: "Marketing" },
+      { id: "id3", email: "marketing@other.example", name: "Not a team" },
+      { id: "id4", email: "alias@example.com", name: "Alias" },
+      { id: "id6", email: "support@other.example", name: "Support" },
+    ],
+    bob: [{ id: "id5", email: "sales@example.com", name: "Sales" }],
+  };
+  const { settings, calls, stored } = services({
+    alice: ok({}, ["marketing", "sales", "support@other.example"]),
+    bob: ok({ "team-mailbox.send.anonymously": "true" }, ["sales"]),
+  }, identities);
+  await settings.syncAll();
+  const alice = { name: "Alice Liddell", email: "alice@example.com" };
+  assert.deepEqual(calls.senders, [{ id2: alice, id6: alice }]);
+
+  // Saved: applied at startup, before the settings are read again
+  const restarted = services({}, {}, JSON.parse(JSON.stringify(stored)));
+  await restarted.settings.init();
+  assert.deepEqual(restarted.calls.senders, [{ id2: alice, id6: alice }]);
+});
+
+test("a failed read keeps the account's senders, an account without the extension loses them", async () => {
+  const servers = { alice: ok({}, ["marketing"]), bob: ok({}, ["sales"]) };
+  const { settings, calls } = services(servers, {
+    alice: [{ id: "id1", email: "marketing@example.com" }],
+    bob: [{ id: "id2", email: "sales@example.com" }],
+  });
+  await settings.syncAll();
+  servers.alice = { success: false, error: "connection refused" };
+  servers.bob = { success: false, unsupported: true, error: "no X-TMAIL" };
+  await assert.rejects(settings.syncAll(), /alice: connection refused/);
+  assert.deepEqual(calls.senders.at(-1), { id1: { name: "", email: "alice@example.com" } });
+});

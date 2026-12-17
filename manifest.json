@@ -18,6 +18,7 @@
     "messagesTagsList",
     "accountsRead",
     "accountsIdentities",
+    "addressBooks",
     "storage"
   ],
   "experiment_apis": {
@@ -43,6 +44,8 @@
       "src/core/constants.js",
       "src/core/label-sync.js",
       "src/core/identity-sync.js",
+      "src/core/settings-sync.js",
+      "src/core/autocomplete.js",
       "src/background.js"
     ]
   },

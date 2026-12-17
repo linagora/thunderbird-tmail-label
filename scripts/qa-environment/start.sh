@@ -31,9 +31,13 @@ docker network inspect "$QA_NETWORK" >/dev/null 2>&1 || docker network create "$
 echo "==> tmail-backend ($TMAIL_IMAGE)"
 openssl genrsa -out "$RUN/james/jwt_privatekey" 2048 2>/dev/null
 openssl rsa -in "$RUN/james/jwt_privatekey" -pubout -out "$RUN/james/jwt_publickey" 2>/dev/null
-# IMAP authentication without TLS (the image refuses it by default): Thunderbird reaches it in clear, on its network
+# IMAP authentication without TLS (the image refuses it by default): Thunderbird reaches it in clear, on its network.
+# The Twake Mail IMAP extensions come with TMailImapPackage, declared on every IMAP server.
 docker run --rm --entrypoint cat "$TMAIL_IMAGE" /root/conf/imapserver.xml \
-  | sed 's#<plainAuthDisallowed>true</plainAuthDisallowed>#<plainAuthDisallowed>false</plainAuthDisallowed>#' > "$RUN/james/imapserver.xml"
+  | sed -e 's#<plainAuthDisallowed>true</plainAuthDisallowed>#<plainAuthDisallowed>false</plainAuthDisallowed>#' \
+        -e '/<imapPackages>/d' \
+        -e 's#</imapserver>#<imapPackages>com.linagora.tmail.imap.TMailImapPackage</imapPackages>\
+</imapserver>#' > "$RUN/james/imapserver.xml"
 chmod 644 "$RUN/james/"*
 docker run -d --name "$JAMES" --network "$QA_NETWORK" --network-alias james \
   -p "127.0.0.1:$QA_JMAP_PORT:80" -p "127.0.0.1:$QA_WEBADMIN_PORT:8000" \

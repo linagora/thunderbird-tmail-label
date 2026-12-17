@@ -5,6 +5,8 @@
 var { ExtensionCommon } = ChromeUtils.importESModule(
   "resource://gre/modules/ExtensionCommon.sys.mjs"
 );
+var { ExtensionSupport } = ChromeUtils.importESModule("resource:///modules/ExtensionSupport.sys.mjs");
+var { MailServices } = ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");
 var { ExtensionError } = ChromeUtils.importESModule(
   "resource://gre/modules/ExtensionUtils.sys.mjs"
 );
@@ -25,6 +27,8 @@ var { ExtensionError } = ChromeUtils.importESModule(
 var imapMetadata = class extends ExtensionAPI {
   getAPI(context) {
     const self = this;
+    this.extensionId = context.extension.id;
+    context.callOnClose(this);
 
     // Store event listeners
     if (!imapMetadata._eventListeners) {
@@ -137,6 +141,75 @@ var imapMetadata = class extends ExtensionAPI {
          */
         async setIdentitySuppressSigSep(identityId, suppress) {
           self.getIdentity(identityId).suppressSigSep = suppress;
+        },
+
+        /**
+         * The Twake Mail settings of an account (X-TMAIL-SETTINGS-GET), and
+         * the names of the team mailboxes the user can open.
+         */
+        async getTwakeSettings(accountId) {
+          try {
+            const { server } = self.getServerAndFolder(accountId, "INBOX");
+            return { success: true, ...await self.fetchTwakeSettings(server) };
+          } catch (error) {
+            console.error("Twake Mail: getTwakeSettings error", error);
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+          }
+        },
+
+        /**
+         * Whether Thunderbird asks for a read receipt by default for the
+         * messages of an identity. The identity then uses its own receipt
+         * preferences, which start as copies of the global ones.
+         */
+        async setIdentityReturnReceipt(identityId, request) {
+          self.setIdentityReturnReceipt(self.getIdentity(identityId), request);
+        },
+
+        /**
+         * Whether Thunderbird blocks the remote content of messages: one
+         * preference for every account.
+         */
+        async setRemoteContentBlocked(blocked) {
+          Services.prefs.setBoolPref("mailnews.message_display.disable_remote_image", blocked);
+        },
+
+        /**
+         * The Sender header of the messages sent from identities: identity id
+         * to the { name, email } it names. It replaces the previous map; the
+         * other identities send no Sender.
+         */
+        async setIdentitySenders(senders) {
+          self.setIdentitySenders(senders);
+        },
+
+        /**
+         * The contacts of an account matching `text`, from the Twake Mail
+         * autocomplete (X-TMAIL-AUTOCOMPLETE): [{ name, email }].
+         */
+        async autocomplete(accountId, text) {
+          try {
+            const { server } = self.getServerAndFolder(accountId, "INBOX");
+            return { success: true, contacts: await self.fetchAutocomplete(server, text) };
+          } catch (error) {
+            console.error("Twake Mail: autocomplete error", error);
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+          }
+        },
+
+        /**
+         * Create labels on the Twake Mail server of an account
+         * (X-TMAIL-LABEL-CREATE), on one connection: one result per label.
+         */
+        async createLabels(accountId, labels) {
+          try {
+            const { server } = self.getServerAndFolder(accountId, "INBOX");
+            const results = await self.createLabelsOnServer(server, labels);
+            return { success: true, results };
+          } catch (error) {
+            console.error("Twake Mail: createLabels error", error);
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+          }
         },
 
         /**
@@ -258,10 +331,198 @@ var imapMetadata = class extends ExtensionAPI {
   }
 
   /**
+   * * X-TMAIL-AUTOCOMPLETE name address, for each contact matching `text`.
+   */
+  async fetchAutocomplete(server, text) {
+    const [result] = await this.runRawImap(server, {
+      xTmail: ["X-TMAIL-AUTOCOMPLETE"],
+      steps: [{ parts: this.commandParts("X-TMAIL-AUTOCOMPLETE", [text]), shown: "X-TMAIL-AUTOCOMPLETE <text>" }],
+    });
+    if (result.status !== "OK") {
+      throw new Error("X-TMAIL-AUTOCOMPLETE failed: " + result.line);
+    }
+    return result.untagged
+      .filter(line => /^\* X-TMAIL-AUTOCOMPLETE /i.test(line))
+      .map(line => {
+        const [name, email] = this.parseTmailValues(line, "X-TMAIL-AUTOCOMPLETE");
+        if (!email) throw new Error("Unreadable X-TMAIL-AUTOCOMPLETE response");
+        return name ? { name, email } : { email };
+      });
+  }
+
+  /**
+   * Reads the settings with X-TMAIL-SETTINGS-GET, and the team mailboxes
+   * with a LIST of the #TeamMailbox namespace, on one connection:
+   * { settings: { key: value or null }, readOnly: [keys], teamMailboxes: [names] }.
+   */
+  async fetchTwakeSettings(server) {
+    const [get, list] = await this.runRawImap(server, {
+      xTmail: ["X-TMAIL-SETTINGS"],
+      steps: [{ parts: ["X-TMAIL-SETTINGS-GET"] }, { parts: ['LIST "" "#TeamMailbox*"'] }],
+    });
+    if (get.status !== "OK") {
+      throw new Error("X-TMAIL-SETTINGS-GET failed: " + get.line);
+    }
+    const settings = {};
+    const readOnly = [];
+    for (const line of get.untagged) {
+      if (!/^\* X-TMAIL-SETTINGS /i.test(line)) continue;
+      const [key, value, access] = this.parseTmailValues(line, "X-TMAIL-SETTINGS");
+      if (!key) throw new Error("Unreadable X-TMAIL-SETTINGS response");
+      settings[key] = value;
+      if (String(access).toUpperCase() === "READ-ONLY") readOnly.push(key);
+    }
+    // Without team mailboxes, a server may refuse the namespace: none.
+    // The team mailboxes are the children of #TeamMailbox, whatever the
+    // delimiter: "name" (in the user's domain) or "name@domain".
+    const teamMailboxes = list.status !== "OK" ? [] : list.untagged
+      .map(line => this.parseListedMailbox(line))
+      .filter(listed => listed && listed.delimiter && listed.name.startsWith("#TeamMailbox" + listed.delimiter))
+      .map(listed => ({ ...listed, name: listed.name.slice("#TeamMailbox".length + 1) }))
+      .filter(listed => listed.name && !listed.name.includes(listed.delimiter))
+      .map(listed => listed.name);
+    return { settings, readOnly, teamMailboxes };
+  }
+
+  /**
+   * The { delimiter, name } of a "* LIST (flags) delimiter name" response,
+   * null for another response.
+   */
+  parseListedMailbox(response) {
+    const malformed = () => new Error("Unreadable LIST response");
+    const { take, string } = this.scanner(response, malformed);
+    if (!take(/\* LIST \([^)]*\) /iy)) return null;
+    const delimiter = string();
+    const name = string();
+    return name === null ? null : { delimiter, name: this.utf8(name) };
+  }
+
+
+  setIdentityReturnReceipt(identity, request) {
+    // Without its own preferences, an identity follows the global ones.
+    if (!identity.getBoolAttribute("use_custom_prefs")) {
+      const accountManager = Cc["@mozilla.org/messenger/account-manager;1"].getService(Ci.nsIMsgAccountManager);
+      for (const server of accountManager.getServersForIdentity(identity)) {
+        server.setIntValue("incorporate_return_receipt", Services.prefs.getIntPref("mail.incorporate.return_receipt", 0));
+        server.setBoolValue("mdn_report_enabled", Services.prefs.getBoolPref("mail.mdn.report.enabled", true));
+        for (const name of ["not_in_to_cc", "outside_domain", "other"]) {
+          server.setIntValue(`mdn_${name}`, Services.prefs.getIntPref(`mail.mdn.report.${name}`, 2));
+        }
+      }
+      identity.setBoolAttribute("use_custom_prefs", true);
+    }
+    identity.setBoolAttribute("request_return_receipt_on", request);
+  }
+
+  /**
+   * Adds the Sender header of the identity a compose window sends from,
+   * when the compose window sends (compose-send-message).
+   */
+  setIdentitySenders(senders) {
+    this.senders = new Map(Object.entries(senders || {}).map(([identityId, sender]) => [identityId, this.mailbox(sender)]));
+    if (this.composeListenerId || !this.senders.size) return;
+    this.composeListenerId = `${this.extensionId}-team-sender`;
+    this.composeWindows = new Map();
+    ExtensionSupport.registerWindowListener(this.composeListenerId, {
+      chromeURLs: ["chrome://messenger/content/messengercompose/messengercompose.xhtml"],
+      onLoadWindow: win => {
+        const onSend = () => this.addSender(win);
+        win.addEventListener("compose-send-message", onSend);
+        this.composeWindows.set(win, onSend);
+      },
+      onUnloadWindow: win => this.composeWindows.delete(win),
+    });
+  }
+
+  /**
+   * The { name, email } of an address header, checked: Sender is an address
+   * header, that Thunderbird encodes itself.
+   */
+  mailbox({ name, email }) {
+    if (/[\s<>,;"]/.test(email) || !/^[^@]+@[^@]+$/.test(email)) {
+      throw new ExtensionError(`Invalid address: ${email}`);
+    }
+    return { name: String(name || "").replace(/[\r\n]+/g, " ").trim(), email };
+  }
+
+  addSender(win) {
+    const fields = win.gMsgCompose?.compFields;
+    const identity = win.gCurrentIdentity;
+    if (!fields || !identity) return;
+    const sender = this.senders.get(identity.key);
+    if (sender) {
+      fields.setAddressingHeader("Sender", [MailServices.headerParser.makeMailboxObject(sender.name, sender.email)]);
+    } else {
+      fields.deleteHeader("Sender");
+    }
+  }
+
+  close() {
+    if (this.composeListenerId) {
+      ExtensionSupport.unregisterWindowListener(this.composeListenerId);
+      for (const [win, onSend] of this.composeWindows) {
+        win.removeEventListener("compose-send-message", onSend);
+      }
+      this.composeListenerId = null;
+    }
+  }
+
+  /**
+   * Creates labels with X-TMAIL-LABEL-CREATE: for each, { success, label }
+   * or { success: false, error, exists } (`exists`: the keyword already has
+   * a label).
+   */
+  async createLabelsOnServer(server, labels) {
+    const results = await this.runRawImap(server, {
+      xTmail: ["X-TMAIL-LABEL"],
+      steps: labels.map(label => ({
+        parts: this.commandParts("X-TMAIL-LABEL-CREATE",
+          [label.displayName, label.color || null, label.keyword || null, label.description || null]),
+      })),
+    });
+    return results.map(result => {
+      if (result.status !== "OK") {
+        return { success: false, error: result.line, exists: result.status === "NO" && /already exists/i.test(result.line) };
+      }
+      const created = result.untagged.find(line => /^\* X-TMAIL-LABEL /i.test(line));
+      return created ? { success: true, label: this.parseTmailLabel(created) } : { success: false, error: "No label returned" };
+    });
+  }
+
+  /**
    * Fetch metadata via raw IMAP socket — sends GETMETADATA and parses lines
    * with the provided parseFn.
    */
   async fetchMetadataViaRawImap(server, folder, metadataPath, parseFn) {
+    const [result] = await this.runRawImap(server, {
+      requireMetadata: true,
+      steps: [{ parts: [`GETMETADATA "INBOX" (DEPTH infinity) ${metadataPath}`] }],
+    });
+    if (result.status === "BAD") {
+      // BAD: the command is unknown, the server is not Twake Mail.
+      throw this.unsupported("GETMETADATA not supported: " + result.line);
+    }
+    if (result.status !== "OK") {
+      throw new Error("GETMETADATA failed: " + result.line);
+    }
+    return result.untagged.filter(line => line.startsWith("* METADATA")).flatMap(line => parseFn(line));
+  }
+
+  /**
+   * Runs `options.steps` on a raw IMAP connection, once authenticated: each
+   * step is a command, `parts` its text split where the server must answer
+   * "+" before a literal. Resolves with one result per step: its tagged
+   * status (OK, NO or BAD), that line, and the untagged responses it got.
+   * A step that fails does not stop the next ones.
+   *
+   * `options.requireMetadata`: the server must announce METADATA.
+   * `options.xTmail`: the Twake Mail IMAP extensions the steps use, eg
+   * ["X-TMAIL-LABEL"]: the server must announce them, and they are enabled
+   * (ENABLE X-TMAIL) before the steps.
+   */
+  async runRawImap(server, options) {
+    const steps = options.steps || [];
+    const xTmail = options.xTmail || null;
     const host = this.hostOf(server);
     if (!host) {
       throw new Error(`No IMAP host name for account ${server.key}`);
@@ -314,13 +575,17 @@ var imapMetadata = class extends ExtensionAPI {
 
         const trace = this.traceEnabled();
         let commandTag = 0;
-        let loginContinuations = [];
+        // Parts of the command in progress the server must ask for with "+"
+        let continuations = [];
         let capabilities = null;
         // Capabilities the server announces once authenticated.
         let authenticatedCapabilities = null;
         let state = "greeting";
         let responseBuffer = "";
-        const items = [];
+        const results = [];
+        let stepIndex = 0;
+        let stepUntagged = [];
+        let enabled = [];
 
         // Bytes not written yet: the stream is non-blocking, so write() can
         // take part of them, or none while the TLS handshake runs.
@@ -366,7 +631,7 @@ var imapMetadata = class extends ExtensionAPI {
             return;
           }
           // Parts after the first are literals, sent on the server's "+".
-          loginContinuations = loginParts.slice(1);
+          continuations = loginParts.slice(1);
           state = "login";
           sendCommand(loginParts[0], "LOGIN <redacted>");
         };
@@ -386,24 +651,47 @@ var imapMetadata = class extends ExtensionAPI {
         };
 
         const authenticated = (announced) => {
-          if (announced && !announced.includes("METADATA") && !announced.includes("METADATA-SERVER")) {
+          if (options.requireMetadata && announced && !announced.includes("METADATA") && !announced.includes("METADATA-SERVER")) {
             fail(this.unsupported("The server does not support IMAP METADATA"));
             return;
           }
-          const known = announced || capabilities;
+          const known = announced || capabilities || [];
+          if (xTmail) {
+            const missing = ["ENABLE", "X-TMAIL", ...xTmail].filter(capability => !known.includes(capability));
+            if (missing.length) {
+              fail(this.unsupported("The server does not offer the Twake Mail IMAP extensions: " + missing.join(" ")));
+              return;
+            }
+          }
+          const toEnable = [];
           // Without UTF8=ACCEPT (RFC 6855), tmail-backend replaces the
           // non-ASCII characters of quoted values with "?".
-          if (known && known.includes("ENABLE") && known.includes("UTF8=ACCEPT")) {
+          if (known.includes("ENABLE") && known.includes("UTF8=ACCEPT")) {
+            toEnable.push("UTF8=ACCEPT");
+          }
+          // The Twake Mail commands are refused until X-TMAIL is enabled.
+          if (xTmail) {
+            toEnable.push("X-TMAIL");
+          }
+          if (toEnable.length) {
             state = "enable";
-            sendCommand("ENABLE UTF8=ACCEPT");
+            sendCommand(`ENABLE ${toEnable.join(" ")}`);
             return;
           }
-          getMetadata();
+          nextStep();
         };
 
-        const getMetadata = () => {
-          state = "getmetadata";
-          sendCommand(`GETMETADATA "INBOX" (DEPTH infinity) ${metadataPath}`);
+        const nextStep = () => {
+          if (stepIndex >= steps.length) {
+            state = "logout";
+            sendCommand("LOGOUT");
+            return;
+          }
+          const step = steps[stepIndex];
+          state = "step";
+          stepUntagged = [];
+          continuations = step.parts.slice(1);
+          sendCommand(step.parts[0], step.shown || step.parts[0]);
         };
 
         // Upgrades the connection after the server's OK to STARTTLS. Reading
@@ -489,8 +777,8 @@ var imapMetadata = class extends ExtensionAPI {
                   if (line.startsWith("* ") && this.parseCapabilities(line)) {
                     // Sent before the OK to LOGIN: these are the authenticated ones
                     authenticatedCapabilities = this.parseCapabilities(line);
-                  } else if (line.startsWith("+") && loginContinuations.length) {
-                    send(loginContinuations.shift(), "<redacted>");
+                  } else if (line.startsWith("+") && continuations.length) {
+                    send(continuations.shift(), "<redacted>");
                   } else if (line.match(/^A\d+ OK/)) {
                     afterLogin(line);
                   } else if (line.match(/^A\d+ (NO|BAD)/)) {
@@ -507,30 +795,32 @@ var imapMetadata = class extends ExtensionAPI {
                     authenticated(null);
                   }
                 } else if (state === "enable") {
-                  // A refused ENABLE only costs the non-ASCII characters.
-                  if (line.match(/^A\d+ (OK|NO|BAD)/)) {
-                    getMetadata();
+                  const announcedEnabled = line.match(/^\* ENABLED(.*)$/i);
+                  if (announcedEnabled) {
+                    enabled.push(...announcedEnabled[1].trim().toUpperCase().split(/\s+/));
+                  } else if (line.match(/^A\d+ (OK|NO|BAD)/)) {
+                    // A refused UTF8=ACCEPT only costs the non-ASCII characters;
+                    // the Twake Mail commands need X-TMAIL.
+                    if (xTmail && !enabled.includes("X-TMAIL")) {
+                      fail(this.unsupported("The server did not enable X-TMAIL: " + line));
+                      return;
+                    }
+                    nextStep();
                   }
-                } else if (state === "getmetadata") {
-                  if (line.startsWith("* METADATA")) {
-                    const parsed = parseFn(line);
-                    items.push(...parsed);
-                  } else if (line.match(/^A\d+ OK/)) {
-                    state = "logout";
-                    sendCommand("LOGOUT");
-                  } else if (line.match(/^A\d+ BAD/)) {
-                    // BAD: the command is unknown, the server is not Twake Mail.
-                    reject(this.unsupported("GETMETADATA not supported: " + line));
-                    cleanup();
-                    return;
-                  } else if (line.match(/^A\d+ NO/)) {
-                    reject(new Error("GETMETADATA failed: " + line));
-                    cleanup();
-                    return;
+                } else if (state === "step") {
+                  const tagged = line.match(/^A\d+ (OK|NO|BAD)\b/i);
+                  if (line.startsWith("+") && continuations.length) {
+                    send(continuations.shift(), "<literal>");
+                  } else if (tagged) {
+                    results.push({ status: tagged[1].toUpperCase(), line, untagged: stepUntagged });
+                    stepIndex++;
+                    nextStep();
+                  } else if (line.startsWith("* ")) {
+                    stepUntagged.push(line);
                   }
                 } else if (state === "logout") {
                   if (line.match(/^A\d+ OK/) || line.startsWith("* BYE")) {
-                    resolve(items);
+                    resolve(results);
                     cleanup();
                     return;
                   }
@@ -653,6 +943,34 @@ var imapMetadata = class extends ExtensionAPI {
       } else {
         parts.push(`${current} {${unescape(encodeURIComponent(value)).length}}`);
         current = value;
+      }
+    }
+    parts.push(current);
+    return parts;
+  }
+
+  /**
+   * A command whose arguments are `values`, split like loginParts: ASCII
+   * values are quoted strings, others (non-ASCII, line breaks) UTF-8
+   * literals; null is NIL.
+   */
+  commandParts(command, values) {
+    const parts = [];
+    let current = command;
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        current += " NIL";
+        continue;
+      }
+      const text = String(value);
+      if (text.includes("\0")) {
+        throw new Error("A value cannot contain NUL");
+      }
+      if (/^[\x20-\x7e]*$/.test(text)) {
+        current += ` "${text.replace(/[\\"]/g, "\\$&")}"`;
+      } else {
+        parts.push(`${current} {${unescape(encodeURIComponent(text)).length}}`);
+        current = text;
       }
     }
     parts.push(current);
@@ -812,8 +1130,11 @@ var imapMetadata = class extends ExtensionAPI {
    * without values, has none. Throws on a malformed response, so that a
    * misread is reported instead of being taken as an empty list.
    */
-  parseMetadata(response) {
-    const malformed = () => new Error("Unreadable METADATA response");
+  /**
+   * Reads the values of an IMAP response one after the other: atoms, quoted
+   * strings or literals (their bytes, one character each), NIL being null.
+   */
+  scanner(response, malformed) {
     let pos = 0;
     const take = (regex) => {
       regex.lastIndex = pos;
@@ -835,13 +1156,54 @@ var imapMetadata = class extends ExtensionAPI {
       if (match) return match[0].toUpperCase() === "NIL" ? null : match[0];
       throw malformed();
     };
-    const utf8 = (bytes) => {
-      try {
-        return decodeURIComponent(escape(bytes));
-      } catch (e) {
-        return bytes;
-      }
+    const atEnd = () => {
+      take(/ */y);
+      return pos >= response.length;
     };
+    return { take, string, atEnd };
+  }
+
+  utf8(bytes) {
+    try {
+      return decodeURIComponent(escape(bytes));
+    } catch (e) {
+      return bytes;
+    }
+  }
+
+  /**
+   * Values of an untagged "* NAME value ..." response of a Twake Mail IMAP
+   * extension, decoded from UTF-8, NIL being null. Throws on a malformed
+   * response.
+   */
+  parseTmailValues(response, name) {
+    const malformed = () => new Error(`Unreadable ${name} response`);
+    const { take, string, atEnd } = this.scanner(response, malformed);
+    if (!take(new RegExp(`\\* ${name}(?= |$)`, "iy"))) throw malformed();
+    const values = [];
+    while (!atEnd()) {
+      const value = string();
+      values.push(value === null ? null : this.utf8(value));
+    }
+    return values;
+  }
+
+  /**
+   * * X-TMAIL-LABEL id display-name color keyword description access
+   */
+  parseTmailLabel(response) {
+    const [id, displayName, color, keyword, description, access] = this.parseTmailValues(response, "X-TMAIL-LABEL");
+    if (!id || !displayName || !keyword) throw new Error("Unreadable X-TMAIL-LABEL response");
+    const label = { id, keyword, displayName, readOnly: String(access).toUpperCase() === "READ-ONLY" };
+    if (color) label.color = color;
+    if (description) label.description = description;
+    return label;
+  }
+
+  parseMetadata(response) {
+    const malformed = () => new Error("Unreadable METADATA response");
+    const { take, string } = this.scanner(response, malformed);
+    const utf8 = (bytes) => this.utf8(bytes);
 
     if (!take(/\* METADATA /iy)) throw malformed();
     string(); // mailbox
