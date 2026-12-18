@@ -227,7 +227,7 @@
       {
         "name": "setRemoteContentBlocked",
         "type": "function",
-        "description": "Whether Thunderbird blocks the remote content of messages, for every account.",
+        "description": "Whether Thunderbird blocks the remote content of messages, for every account. Returns whether it did before.",
         "async": true,
         "parameters": [{ "name": "blocked", "type": "boolean" }]
       },

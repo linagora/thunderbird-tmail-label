@@ -637,7 +637,7 @@ test("asks the autocomplete, without logging what the user types", async () => {
   assert.ok(!logs.some(line => line.includes("secret-search")));
 });
 
-test("requests receipts without overwriting the reply policy another identity customised", () => {
+test("requests receipts without overwriting the reply policy the account customised", () => {
   const attributes = initial => {
     const values = { ...initial };
     const set = (name, value) => { values[name] = value; };
@@ -645,16 +645,22 @@ test("requests receipts without overwriting the reply policy another identity cu
   };
   scope.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 2 } };
   for (const [customised, expected] of [[true, false], [false, true]]) {
-    const server = attributes({ mdn_report_enabled: false });
+    const server = { key: "server1", ...attributes({ mdn_report_enabled: false }) };
     const first = { key: "id1", ...attributes({ use_custom_prefs: customised }) };
     const second = { key: "id2", ...attributes() };
     scope.Ci = { nsIMsgAccountManager: {} };
     scope.Cc = { "@mozilla.org/messenger/account-manager;1": { getService: () => ({
       getServersForIdentity: () => [server],
-      getIdentitiesForServer: () => [first, second],
+      accounts: [{ incomingServer: null }, { incomingServer: { key: "server1" }, defaultIdentity: first }],
     }) } };
     api.setIdentityReturnReceipt(second, true);
     assert.equal(server.values.mdn_report_enabled, expected);
     assert.deepEqual(second.values, { use_custom_prefs: true, request_return_receipt_on: true });
+
+    // The default identity set back to the global policy: copied again
+    first.values.use_custom_prefs = false;
+    server.values.mdn_report_enabled = false;
+    api.setIdentityReturnReceipt(first, true);
+    assert.equal(server.values.mdn_report_enabled, true);
   }
 });
