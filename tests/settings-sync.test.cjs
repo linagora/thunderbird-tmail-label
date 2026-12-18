@@ -7,7 +7,7 @@ const load = file => readFileSync(`${__dirname}/../src/${file}`, "utf8");
 
 // Loads the settings sync against a fake Thunderbird: `servers` maps an
 // account to what getTwakeSettings answers, `identities` to its identities.
-function services(servers, identities, stored = {}) {
+function services(servers, identities, stored = {}, otherAccounts = []) {
   const calls = { receipts: [], remoteBlocked: [], senders: [] };
   const browser = {
     storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
@@ -18,7 +18,10 @@ function services(servers, identities, stored = {}) {
       setRemoteContentBlocked: async blocked => calls.remoteBlocked.push(blocked),
       setIdentitySenders: async senders => calls.senders.push(JSON.parse(JSON.stringify(senders))),
     },
-    accounts: { get: async id => ({ id, identities: identities[id] || [] }) },
+    accounts: {
+      get: async id => ({ id, identities: identities[id] || [] }),
+      list: async () => [...Object.keys(servers).map(id => ({ id, type: "imap" })), ...otherAccounts],
+    },
   };
   const scope = vm.createContext({ browser, console: { log() {}, warn() {}, error() {} } });
   vm.runInContext(`${load("core/constants.js")}
@@ -57,6 +60,63 @@ test("blocks remote content when one account does, and leaves it alone when none
     await settings.syncAll();
     assert.deepEqual(calls.remoteBlocked, expected, JSON.stringify(values));
   }
+});
+
+const unsupported = { success: false, unsupported: true, error: "no X-TMAIL" };
+const images = value => ok({ "display.remote.images": value });
+
+test("does not show remote content when an account is not a Twake Mail one", async () => {
+  for (const [servers, others, expected] of [
+    [{ alice: images("true"), gmail: unsupported }, [], []],
+    [{ alice: images("true") }, [{ id: "pop", type: "pop3" }], []],
+    [{ alice: images("true") }, [{ id: "a", type: "none" }, { id: "b", type: "local" }, { id: "c", type: "rss" }], [false]],
+    [{ alice: images("false"), gmail: unsupported }, [], [true]],
+  ]) {
+    const { settings, calls } = services(servers, {}, {}, others);
+    await settings.syncAll();
+    assert.deepEqual(calls.remoteBlocked, expected, JSON.stringify([servers, others]));
+  }
+});
+
+test("does not show remote content while an account could not be read", async () => {
+  const servers = { alice: { success: false, error: "connection refused" }, bob: images("true") };
+  const { settings, calls } = services(servers, {});
+  await assert.rejects(settings.syncAll(), /alice: connection refused/);
+  assert.deepEqual(calls.remoteBlocked, []);
+  servers.alice = images("true");
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false]);
+  servers.alice = { success: false, error: "connection refused" };
+  await assert.rejects(settings.syncAll());
+  assert.deepEqual(calls.remoteBlocked, [false], "a failed read undoes nothing");
+});
+
+test("shows remote content once, until the setting changes, also after a restart", async () => {
+  const servers = { alice: images("true") };
+  const { settings, calls, stored } = services(servers, {});
+  await settings.syncAll();
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false]);
+
+  const restarted = services(servers, {}, stored);
+  await restarted.settings.init();
+  await restarted.settings.syncAll();
+  assert.deepEqual(restarted.calls.remoteBlocked, []);
+  servers.alice = images("false");
+  await restarted.settings.syncAll();
+  servers.alice = images("true");
+  await restarted.settings.syncAll();
+  assert.deepEqual(restarted.calls.remoteBlocked, [true, false]);
+});
+
+test("blocks remote content again, once, when another account is added", async () => {
+  const others = [];
+  const { settings, calls } = services({ alice: images("true") }, {}, {}, others);
+  await settings.syncAll();
+  others.push({ id: "pop", type: "pop3" });
+  await settings.syncAll();
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false, true]);
 });
 
 test("a message sent from a team mailbox names the user in Sender, unless they send anonymously", async () => {
