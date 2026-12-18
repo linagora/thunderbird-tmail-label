@@ -13,7 +13,7 @@ const TWAKE_MAIL = {
     IDENTITY_MAP: "identityMap",
     PUSHED_TAGS: "pushedTags",
     TEAM_SENDERS: "teamSenders",
-    REMOTE_IMAGES_SHOWN: "remoteImagesShown",
+    REMOTE_IMAGES: "remoteImages",
     SETTINGS: "settings",
   },
 

@@ -25,25 +25,26 @@ const SettingsSyncService = {
   // messages sent from its team mailbox identities
   _senders: new Map(),
 
-  // What the last sync applied of display.remote.images: true (shown), false
-  // (blocked) or null (nothing). Saved: remote content is shown once, when the
-  // Twake Mail settings change, not over a later choice made in Thunderbird.
-  _remoteImagesShown: null,
-
-  // Accounts whose messages hold no tracking remote content
-  ACCOUNT_TYPES_WITHOUT_MAIL: ["none", "local", "rss"],
+  // State of display.remote.images, saved: remote content is shown once, when
+  // the Twake Mail setting changes, not over a later choice in Thunderbird.
+  //   shown      what was last applied: true, false (blocked) or null (nothing)
+  //   suspended  blocked because of an account without Twake Mail: "resume" to
+  //              show again without it, "keep" when the user had blocked
+  //   twakeIds   the accounts known to be Twake Mail ones
+  _remoteImages: { shown: null, suspended: null, twakeIds: [] },
 
   /**
    * Applies the senders of the last sync, saved: the Sender is added from
    * startup, before a sync reads the settings again.
    */
   async init() {
+    browser.accounts.onCreated.addListener((id, account) => this._onAccountCreated(account));
     try {
       const data = await browser.storage.local.get([
         TWAKE_MAIL.STORAGE_KEYS.TEAM_SENDERS,
-        TWAKE_MAIL.STORAGE_KEYS.REMOTE_IMAGES_SHOWN,
+        TWAKE_MAIL.STORAGE_KEYS.REMOTE_IMAGES,
       ]);
-      this._remoteImagesShown = data[TWAKE_MAIL.STORAGE_KEYS.REMOTE_IMAGES_SHOWN] ?? null;
+      Object.assign(this._remoteImages, data[TWAKE_MAIL.STORAGE_KEYS.REMOTE_IMAGES]);
       for (const [accountId, senders] of Object.entries(data[TWAKE_MAIL.STORAGE_KEYS.TEAM_SENDERS] || {})) {
         this._senders.set(accountId, senders);
       }
@@ -69,7 +70,6 @@ const SettingsSyncService = {
     const failures = [];
     // Twake Mail account id -> its display.remote.images (null: not set)
     const remoteImages = new Map();
-    const failedIds = new Set();
     for (const account of accounts) {
       try {
         const result = await this.syncAccount(account);
@@ -77,11 +77,10 @@ const SettingsSyncService = {
           remoteImages.set(account.id, result.remoteImages);
         }
       } catch (error) {
-        failedIds.add(account.id);
         failures.push(`${account.name}: ${error.message}`);
       }
     }
-    await this._applyRemoteImages(remoteImages, failedIds);
+    await this._applyRemoteImages(remoteImages);
     await this._applySenders();
     await browser.storage.local.set({ [TWAKE_MAIL.STORAGE_KEYS.TEAM_SENDERS]: Object.fromEntries(this._senders) });
     if (failures.length) {
@@ -93,31 +92,70 @@ const SettingsSyncService = {
    * Thunderbird has one preference for the remote content of every account.
    * It is blocked when one Twake Mail account blocks it. Showing it exposes
    * the mail of every account to tracking: that takes Twake Mail accounts
-   * only, all read, and is undone when another account is added.
+   * only, all read, and is suspended while there is another account.
+   * `remoteImages` maps the accounts read to their setting.
    */
-  async _applyRemoteImages(remoteImages, failedIds) {
+  async _applyRemoteImages(remoteImages) {
+    const state = this._remoteImages;
+    const before = JSON.stringify(state);
     const values = [...remoteImages.values()];
-    let shown = this._remoteImagesShown;
+    const unread = (await browser.accounts.list()).filter((account) =>
+      this._hasMail(account) && !remoteImages.has(account.id));
+    // A known Twake Mail account can be unread for a while: server down,
+    // password not typed yet. It is not another account then.
+    const unreadTwake = unread.filter((account) => state.twakeIds.includes(account.id));
+    state.twakeIds = [...remoteImages.keys(), ...unreadTwake.map((account) => account.id)].sort();
+
     if (values.includes(false)) {
-      shown = false;
+      state.shown = false;
+      state.suspended = null;
       await browser.imapMetadata.setRemoteContentBlocked(true);
-    } else if (shown === true || values.includes(true)) {
-      const others = (await browser.accounts.list()).filter((account) =>
-        !this.ACCOUNT_TYPES_WITHOUT_MAIL.includes(account.type) && !remoteImages.has(account.id));
-      if (others.some((account) => !failedIds.has(account.id))) {
-        if (shown === true) {
-          await browser.imapMetadata.setRemoteContentBlocked(true);
-        }
-        shown = null;
-      } else if (!others.length && values.includes(true) && shown !== true) {
-        shown = true;
+    } else if (unread.length > unreadTwake.length) {
+      await this._suspendRemoteImages();
+    } else if (!unread.length && values.includes(true)) {
+      if (state.shown !== true || state.suspended === "resume") {
         await browser.imapMetadata.setRemoteContentBlocked(false);
       }
+      state.shown = true;
+      state.suspended = null;
     }
-    if (shown !== this._remoteImagesShown) {
-      this._remoteImagesShown = shown;
-      await browser.storage.local.set({ [TWAKE_MAIL.STORAGE_KEYS.REMOTE_IMAGES_SHOWN]: shown });
+    if (JSON.stringify(state) !== before) {
+      await this._saveRemoteImages();
     }
+  },
+
+  /**
+   * Blocks the remote content this extension shows, once: shown again when
+   * the other account is gone, unless the user had blocked it already.
+   */
+  async _suspendRemoteImages() {
+    const state = this._remoteImages;
+    if (state.shown !== true || state.suspended) return;
+    state.suspended = "keep";
+    const wasBlocked = await browser.imapMetadata.setRemoteContentBlocked(true);
+    if (!wasBlocked) {
+      state.suspended = "resume";
+    }
+  },
+
+  async _saveRemoteImages() {
+    await browser.storage.local.set({ [TWAKE_MAIL.STORAGE_KEYS.REMOTE_IMAGES]: this._remoteImages });
+  },
+
+  /** A new account may not be a Twake Mail one: the next sync tells. */
+  async _onAccountCreated(account) {
+    if (!this._hasMail(account)) return;
+    try {
+      await this._suspendRemoteImages();
+      await this._saveRemoteImages();
+    } catch (error) {
+      console.error("Twake Mail: Failed to block remote content for a new account", error);
+    }
+  },
+
+  /** Whether the messages of an account may hold tracking remote content */
+  _hasMail(account) {
+    return !["none", "local", "rss"].includes(account.type);
   },
 
   /**

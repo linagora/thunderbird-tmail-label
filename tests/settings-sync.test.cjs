@@ -9,16 +9,23 @@ const load = file => readFileSync(`${__dirname}/../src/${file}`, "utf8");
 // account to what getTwakeSettings answers, `identities` to its identities.
 function services(servers, identities, stored = {}, otherAccounts = []) {
   const calls = { receipts: [], remoteBlocked: [], senders: [] };
+  const thunderbird = { blocked: true, accountCreated: null };
   const browser = {
     storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
     imapMetadata: {
       getImapAccounts: async () => Object.keys(servers).map(id => ({ id, name: id, username: `${id}@example.com` })),
       getTwakeSettings: async id => servers[id],
       setIdentityReturnReceipt: async (identityId, request) => calls.receipts.push([identityId, request]),
-      setRemoteContentBlocked: async blocked => calls.remoteBlocked.push(blocked),
+      setRemoteContentBlocked: async blocked => {
+        calls.remoteBlocked.push(blocked);
+        const before = thunderbird.blocked;
+        thunderbird.blocked = blocked;
+        return before;
+      },
       setIdentitySenders: async senders => calls.senders.push(JSON.parse(JSON.stringify(senders))),
     },
     accounts: {
+      onCreated: { addListener: listener => { thunderbird.accountCreated = listener; } },
       get: async id => ({ id, identities: identities[id] || [] }),
       list: async () => [...Object.keys(servers).map(id => ({ id, type: "imap" })), ...otherAccounts],
     },
@@ -27,7 +34,7 @@ function services(servers, identities, stored = {}, otherAccounts = []) {
   vm.runInContext(`${load("core/constants.js")}
 ${load("core/settings-sync.js")}
 this.SettingsSyncService = SettingsSyncService;`, scope);
-  return { settings: scope.SettingsSyncService, calls, stored };
+  return { settings: scope.SettingsSyncService, calls, stored, thunderbird };
 }
 
 const ok = (settings, teamMailboxes = []) => ({ success: true, settings, readOnly: [], teamMailboxes });
@@ -117,6 +124,46 @@ test("blocks remote content again, once, when another account is added", async (
   await settings.syncAll();
   await settings.syncAll();
   assert.deepEqual(calls.remoteBlocked, [false, true]);
+});
+
+test("shows remote content again without the other account, unless the user had blocked it", async () => {
+  for (const userBlocks of [false, true]) {
+    const others = [];
+    const { settings, calls, thunderbird } = services({ alice: images("true") }, {}, {}, others);
+    await settings.syncAll();
+    thunderbird.blocked = userBlocks;
+    others.push({ id: "pop", type: "pop3" });
+    await settings.syncAll();
+    others.pop();
+    await settings.syncAll();
+    await settings.syncAll();
+    assert.deepEqual(calls.remoteBlocked, userBlocks ? [false, true] : [false, true, false]);
+  }
+});
+
+test("a Twake Mail account without password yet changes nothing, an unknown account that fails blocks", async () => {
+  const servers = { alice: images("true") };
+  const { settings, calls } = services(servers, {});
+  await settings.syncAll();
+  servers.alice = { success: false, unsupported: true, error: "No saved IMAP password" };
+  await settings.syncAll();
+  servers.alice = images("true");
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false]);
+  servers.gmail = { success: false, error: "too many connections" };
+  await assert.rejects(settings.syncAll());
+  assert.deepEqual(calls.remoteBlocked, [false, true]);
+});
+
+test("blocks remote content as soon as an account is added", async () => {
+  const { settings, calls, stored, thunderbird } = services({ alice: images("true") }, {});
+  await settings.init();
+  await settings.syncAll();
+  await thunderbird.accountCreated("feeds", { id: "feeds", type: "rss" });
+  assert.deepEqual(calls.remoteBlocked, [false]);
+  await thunderbird.accountCreated("pop", { id: "pop", type: "pop3" });
+  assert.deepEqual(calls.remoteBlocked, [false, true]);
+  assert.equal(stored.remoteImages.suspended, "resume");
 });
 
 test("a message sent from a team mailbox names the user in Sender, unless they send anonymously", async () => {
