@@ -160,7 +160,8 @@ var imapMetadata = class extends ExtensionAPI {
         /**
          * Whether Thunderbird asks for a read receipt by default for the
          * messages of an identity. The identity then uses its own receipt
-         * preferences, which start as copies of the global ones.
+         * preferences, which start as copies of the global ones unless another
+         * identity of the account already customised them.
          */
         async setIdentityReturnReceipt(identityId, request) {
           self.setIdentityReturnReceipt(self.getIdentity(identityId), request);
@@ -403,6 +404,11 @@ var imapMetadata = class extends ExtensionAPI {
     if (!identity.getBoolAttribute("use_custom_prefs")) {
       const accountManager = Cc["@mozilla.org/messenger/account-manager;1"].getService(Ci.nsIMsgAccountManager);
       for (const server of accountManager.getServersForIdentity(identity)) {
+        // The reply policy is the server's, shared by its identities: one that
+        // already uses it made it the user's choice, not to be overwritten.
+        const customised = accountManager.getIdentitiesForServer(server)
+          .some((other) => other.key !== identity.key && other.getBoolAttribute("use_custom_prefs"));
+        if (customised) continue;
         server.setIntValue("incorporate_return_receipt", Services.prefs.getIntPref("mail.incorporate.return_receipt", 0));
         server.setBoolValue("mdn_report_enabled", Services.prefs.getBoolPref("mail.mdn.report.enabled", true));
         for (const name of ["not_in_to_cc", "outside_domain", "other"]) {

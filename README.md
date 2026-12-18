@@ -70,7 +70,7 @@ The settings of each account are read with the `X-TMAIL-SETTINGS` IMAP extension
 
 | Twake Mail setting | In Thunderbird |
 |---|---|
-| `read.receipts.always` | "Request a return receipt" by default on each identity of the account (the identity then uses its own receipt preferences, copied from the global ones) |
+| `read.receipts.always` | "Request a return receipt" by default on each identity of the account (the identity then uses its own receipt preferences, copied from the global ones unless another identity of the account already customised them) |
 | `display.remote.images` | Remote content shown or blocked (`mailnews.message_display.disable_remote_image`). One preference for every account: blocked when one account blocks it |
 | `team-mailbox.send.anonymously` | When off, a message sent from a team mailbox identity has a `Sender` header naming the user, like in Twake Mail |
 
