@@ -107,6 +107,7 @@ function fakeImap(greeting, answer, { trace = false, writes = [], fetch = "fetch
     close() {},
   };
   scope.Cc = {
+    "@mozilla.org/login-manager;1": { getService: () => ({ searchLoginsAsync: async () => [] }) },
     "@mozilla.org/network/socket-transport-service;1": {
       getService: () => ({
         createTransport: (types, host, port, proxyInfo) => {
@@ -262,6 +263,16 @@ test("only sends a cleartext LOGIN for accounts using a normal password", async 
   assert.equal((await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", twakeMail, { authMethod: 9, socketType: 3 })).length, 1);
   const anythingInClear = await fakeImap("* OK [CAPABILITY IMAP4rev1 METADATA] ready", twakeMail, { authMethod: 9 }).catch(e => e);
   assert.equal(anythingInClear.unsupported, true);
+});
+
+test("tells a missing password from a server that is not a Twake Mail one", async () => {
+  const ready = "* OK [CAPABILITY IMAP4rev1 METADATA] ready";
+  const noPassword = await fakeImap(ready, twakeMail, { password: "" }).catch(e => e);
+  assert.equal(noPassword.unsupported, true);
+  assert.equal(noPassword.missingPassword, true);
+  const oauth = await fakeImap(ready, twakeMail, { password: "", authMethod: 10 }).catch(e => e);
+  assert.equal(oauth.unsupported, true);
+  assert.equal(oauth.missingPassword, undefined);
 });
 
 test("sends ASCII credentials as quoted strings and others as UTF-8 literals", async () => {

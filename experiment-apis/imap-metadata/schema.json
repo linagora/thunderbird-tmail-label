@@ -70,6 +70,10 @@
             "type": "string",
             "description": "IMAP server hostname"
           },
+          "serverPort": {
+            "type": "integer",
+            "description": "IMAP server port"
+          },
           "username": {
             "type": "string",
             "description": "Username for this account"
@@ -210,7 +214,7 @@
       {
         "name": "getTwakeSettings",
         "type": "function",
-        "description": "Read the Twake Mail settings of an account (X-TMAIL-SETTINGS-GET) and the names of its team mailboxes.",
+        "description": "Read the Twake Mail settings of an account (X-TMAIL-SETTINGS-GET) and the names of its team mailboxes. On failure, unsupported tells an account that cannot hold them, missingPassword that this is only for lack of a saved password.",
         "async": true,
         "parameters": [{ "name": "accountId", "type": "string" }]
       },

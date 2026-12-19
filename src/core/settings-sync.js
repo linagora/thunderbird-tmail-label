@@ -30,8 +30,9 @@ const SettingsSyncService = {
   //   shown      what was last applied: true, false (blocked) or null (nothing)
   //   suspended  blocked because of an account without Twake Mail: "resume" to
   //              show again without it, "keep" when the user had blocked
-  //   twakeIds   the accounts known to be Twake Mail ones
-  _remoteImages: { shown: null, suspended: null, twakeIds: [] },
+  //   twake      the accounts known to be Twake Mail ones: accountId -> the
+  //              server and user they were read with (_serverKey)
+  _remoteImages: { shown: null, suspended: null, twake: {} },
 
   /**
    * Applies the senders of the last sync, saved: the Sender is added from
@@ -70,17 +71,22 @@ const SettingsSyncService = {
     const failures = [];
     // Twake Mail account id -> its display.remote.images (null: not set)
     const remoteImages = new Map();
+    // Accounts that could not be read, but may still be Twake Mail ones
+    const unreadable = new Set();
     for (const account of accounts) {
       try {
         const result = await this.syncAccount(account);
-        if (result) {
+        if (result?.unreadable) {
+          unreadable.add(account.id);
+        } else if (result) {
           remoteImages.set(account.id, result.remoteImages);
         }
       } catch (error) {
+        unreadable.add(account.id);
         failures.push(`${account.name}: ${error.message}`);
       }
     }
-    await this._applyRemoteImages(remoteImages);
+    await this._applyRemoteImages(accounts, remoteImages, unreadable);
     await this._applySenders();
     await browser.storage.local.set({ [TWAKE_MAIL.STORAGE_KEYS.TEAM_SENDERS]: Object.fromEntries(this._senders) });
     if (failures.length) {
@@ -93,18 +99,23 @@ const SettingsSyncService = {
    * It is blocked when one Twake Mail account blocks it. Showing it exposes
    * the mail of every account to tracking: that takes Twake Mail accounts
    * only, all read, and is suspended while there is another account.
-   * `remoteImages` maps the accounts read to their setting.
+   * `remoteImages` maps the accounts read to their setting, `unreadable` holds
+   * the ids of those whose read failed without telling what the server is.
    */
-  async _applyRemoteImages(remoteImages) {
+  async _applyRemoteImages(accounts, remoteImages, unreadable) {
     const state = this._remoteImages;
     const before = JSON.stringify(state);
     const values = [...remoteImages.values()];
     const unread = (await browser.accounts.list()).filter((account) =>
       this._hasMail(account) && !remoteImages.has(account.id));
     // A known Twake Mail account can be unread for a while: server down,
-    // password not typed yet. It is not another account then.
-    const unreadTwake = unread.filter((account) => state.twakeIds.includes(account.id));
-    state.twakeIds = [...remoteImages.keys(), ...unreadTwake.map((account) => account.id)].sort();
+    // password not typed yet. It is not another account then, unless it was
+    // given another server or user: it keeps its id.
+    const serverKeys = new Map(accounts.map((account) => [account.id, this._serverKey(account)]));
+    const unreadTwake = unread.filter((account) => unreadable.has(account.id) &&
+      state.twake[account.id] === serverKeys.get(account.id));
+    state.twake = Object.fromEntries([...remoteImages.keys(), ...unreadTwake.map((account) => account.id)]
+      .sort().map((id) => [id, serverKeys.get(id)]));
 
     if (values.includes(false)) {
       state.shown = false;
@@ -153,6 +164,11 @@ const SettingsSyncService = {
     }
   },
 
+  /** What an account connects to: its id stays when the user edits these */
+  _serverKey(account) {
+    return JSON.stringify([account.serverHost, account.serverPort, account.username]);
+  },
+
   /** Whether the messages of an account may hold tracking remote content */
   _hasMail(account) {
     return !["none", "local", "rss"].includes(account.type);
@@ -160,14 +176,15 @@ const SettingsSyncService = {
 
   /**
    * Applies the settings of an account, but display.remote.images, which it
-   * returns: { remoteImages }, or null for an account without Twake Mail.
+   * returns: { remoteImages }, { unreadable: true } without a password to read
+   * them with, or null for an account without Twake Mail.
    */
   async syncAccount(account) {
     const result = await browser.imapMetadata.getTwakeSettings(account.id);
     if (!result.success && result.unsupported) {
       console.log("Twake Mail: Skipping account without Twake Mail settings", account.id, result.error);
       this._senders.delete(account.id);
-      return null;
+      return result.missingPassword ? { unreadable: true } : null;
     }
     if (!result.success) {
       throw new Error(result.error || "Could not read the settings");

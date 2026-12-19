@@ -55,6 +55,7 @@ var imapMetadata = class extends ExtensionAPI {
                 id: account.key,
                 name: server.prettyName || self.hostOf(server),
                 serverHost: self.hostOf(server),
+                serverPort: server.port,
                 username: server.username,
               });
             }
@@ -153,7 +154,8 @@ var imapMetadata = class extends ExtensionAPI {
             return { success: true, ...await self.fetchTwakeSettings(server) };
           } catch (error) {
             console.error("Twake Mail: getTwakeSettings error", error);
-            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported };
+            return { success: false, error: self.readableError(error), unsupported: !!error.unsupported,
+              missingPassword: !!error.missingPassword };
           }
         },
 
@@ -547,7 +549,10 @@ var imapMetadata = class extends ExtensionAPI {
     const password = await this._getImapPassword(server);
     if (!password) {
       // OAuth accounts have no password: they cannot be read this way.
-      throw this.unsupported("No saved IMAP password for this account");
+      // Says nothing of the server, unlike the other causes: it may come later.
+      const error = this.unsupported("No saved IMAP password for this account");
+      error.missingPassword = true;
+      throw error;
     }
     const loginParts = this.loginParts(username, password);
     const proxyInfo = await this.resolveProxy(host, port);
