@@ -7,13 +7,16 @@ const load = file => readFileSync(`${__dirname}/../src/${file}`, "utf8");
 
 // Loads the settings sync against a fake Thunderbird: `servers` maps an
 // account to what getTwakeSettings answers, `identities` to its identities.
-function services(servers, identities, stored = {}, otherAccounts = []) {
+// `hosts` gives the server of an account ({ serverHost, serverPort }), when the test changes it.
+function services(servers, identities, stored = {}, otherAccounts = [], hosts = {}) {
   const calls = { receipts: [], remoteBlocked: [], senders: [] };
   const thunderbird = { blocked: true, accountCreated: null };
   const browser = {
     storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
     imapMetadata: {
-      getImapAccounts: async () => Object.keys(servers).map(id => ({ id, name: id, username: `${id}@example.com` })),
+      getImapAccounts: async () => Object.keys(servers).map(id => ({
+        id, name: id, serverHost: "imap.example.com", serverPort: 993, username: `${id}@example.com`, ...hosts[id],
+      })),
       getTwakeSettings: async id => servers[id],
       setIdentityReturnReceipt: async (identityId, request) => calls.receipts.push([identityId, request]),
       setRemoteContentBlocked: async blocked => {
@@ -70,6 +73,7 @@ test("blocks remote content when one account does, and leaves it alone when none
 });
 
 const unsupported = { success: false, unsupported: true, error: "no X-TMAIL" };
+const noPassword = { success: false, unsupported: true, missingPassword: true, error: "No saved IMAP password" };
 const images = value => ok({ "display.remote.images": value });
 
 test("does not show remote content when an account is not a Twake Mail one", async () => {
@@ -145,7 +149,7 @@ test("a Twake Mail account without password yet changes nothing, an unknown acco
   const servers = { alice: images("true") };
   const { settings, calls } = services(servers, {});
   await settings.syncAll();
-  servers.alice = { success: false, unsupported: true, error: "No saved IMAP password" };
+  servers.alice = noPassword;
   await settings.syncAll();
   servers.alice = images("true");
   await settings.syncAll();
@@ -153,6 +157,44 @@ test("a Twake Mail account without password yet changes nothing, an unknown acco
   servers.gmail = { success: false, error: "too many connections" };
   await assert.rejects(settings.syncAll());
   assert.deepEqual(calls.remoteBlocked, [false, true]);
+});
+
+test("blocks remote content when a known account is no longer a Twake Mail one", async () => {
+  const servers = { alice: images("true"), bob: images("true") };
+  const { settings, calls } = services(servers, {});
+  await settings.syncAll();
+  servers.alice = unsupported;
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false, true]);
+  servers.alice = noPassword;
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false, true], "it is not known any more");
+  servers.alice = images("true");
+  await settings.syncAll();
+  assert.deepEqual(calls.remoteBlocked, [false, true, false]);
+});
+
+test("blocks remote content when a known account that cannot be read has another server", async () => {
+  for (const [answer, change] of [
+    [noPassword, { serverHost: "imap.other.example" }],
+    [{ success: false, error: "connection refused" }, { serverHost: "imap.other.example" }],
+    [noPassword, { serverPort: 1143 }],
+    [noPassword, { username: "other@example.com" }],
+  ]) {
+    const servers = { alice: images("true"), bob: images("true") };
+    const hosts = {};
+    const before = services(servers, {}, {}, [], hosts);
+    await before.settings.syncAll();
+    // Also after a restart: the server is saved with the account
+    const { settings, calls } = services(servers, {}, before.stored, [], hosts);
+    await settings.init();
+    servers.alice = answer;
+    await settings.syncAll().catch(() => {});
+    assert.deepEqual(calls.remoteBlocked, [], "same server: nothing changes");
+    hosts.alice = change;
+    await settings.syncAll().catch(() => {});
+    assert.deepEqual(calls.remoteBlocked, [true], JSON.stringify([answer.error, change]));
+  }
 });
 
 test("blocks remote content as soon as an account is added", async () => {
