@@ -105,6 +105,8 @@ with the IMAP trace on.
 
 Only custom identities (`maydelete: true`) are synced. The extension matches server identities to Thunderbird identities by UUID (stored mapping) or email (first-sync fallback), then updates name, signature, reply-to, and BCC.
 
+HTML signatures are sanitised before they are applied: only `http(s):`, `cid:` and `data:image/` resources and `http(s):`, `mailto:`, `tel:` and `cid:` links are kept, so that a signature can not name local files. `srcset`, scripts, frames and inline SVG are removed.
+
 Labels and identities can only be created or deleted on the server side (e.g. via Twake Mail Admin).
 
 ## Testing with Docker

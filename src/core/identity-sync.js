@@ -227,7 +227,9 @@ const IdentitySyncService = {
     // TB identities API uses a single `signature` field; signatureIsPlainText
     // controls whether it's rendered as HTML or plain text.
     if (serverIdentity.htmlSignature) {
-      details.signature = serverIdentity.htmlSignature;
+      // Set even when nothing is left of it: an update without a signature would keep
+      // the one applied before.
+      details.signature = this._sanitizeSignature(serverIdentity.htmlSignature);
       details.signatureIsPlainText = false;
     } else if (serverIdentity.textSignature) {
       details.signature = serverIdentity.textSignature;
@@ -236,6 +238,74 @@ const IdentitySyncService = {
     if (serverIdentity.replyTo) details.replyTo = serverIdentity.replyTo;
     // The identities API has no bcc (it rejects the whole call): see imapMetadata.setIdentityBcc
     return details;
+  },
+
+  /**
+   * The signature without what could name a local resource: Thunderbird's composer
+   * loads the signature with the rights of the user and may attach the files it
+   * names (file:, resource:, chrome:...) to the mails sent. Only the web, mailto:,
+   * tel:, cid: and embedded images are kept.
+   */
+  _sanitizeSignature(html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    let removed = 0;
+    const drop = (el) => {
+      el.remove();
+      removed++;
+    };
+    // Never needed by a signature, and able to load resources in ways of their own
+    // (or, for template, to hide its content from querySelectorAll)
+    doc.querySelectorAll(
+      "script, iframe, frame, frameset, object, embed, applet, link, meta, base, template, noscript, svg, math"
+    ).forEach(drop);
+
+    const urlAttributes = [
+      "src", "href", "background", "poster", "data", "action", "formaction", "cite", "longdesc", "lowsrc", "xlink:href",
+    ];
+    for (const el of doc.querySelectorAll("*")) {
+      const isImage = el.localName === "img";
+      const hadSource = el.hasAttribute("src") || el.hasAttribute("srcset");
+      for (const name of urlAttributes) {
+        if (el.hasAttribute(name) && !this._isAllowedUrl(el.getAttribute(name), name === "href")) {
+          el.removeAttribute(name);
+          removed++;
+        }
+      }
+      // A list of URLs, that src stands for
+      if (el.hasAttribute("srcset")) {
+        el.removeAttribute("srcset");
+        removed++;
+      }
+      if (el.hasAttribute("style") && !this._isAllowedCss(el.getAttribute("style"))) {
+        el.removeAttribute("style");
+        removed++;
+      }
+      if (el.localName === "style" && !this._isAllowedCss(el.textContent)) {
+        drop(el);
+      } else if (isImage && hadSource && !el.hasAttribute("src")) {
+        // Would show as a broken image
+        el.remove();
+      }
+    }
+    if (removed) {
+      console.warn("Twake Mail: Removed", removed, "unsafe elements or attributes from an identity signature");
+    }
+    // The parser moves the leading style elements to the head
+    const styles = Array.from(doc.head.querySelectorAll("style"), (el) => el.outerHTML);
+    // No body left when it was a frameset
+    return styles.join("") + (doc.body?.innerHTML ?? "");
+  },
+
+  // An allow list: a relative URL, or a scheme written with control characters, is refused
+  _isAllowedUrl(url, isLink) {
+    const allowed = isLink ? /^\s*(https?:|mailto:|tel:|cid:)/i : /^\s*(https?:|cid:|data:image\/)/i;
+    return allowed.test(url);
+  },
+
+  // Refuses url() out of the allow list, what names a URL without url(), and the
+  // escapes that could hide either
+  _isAllowedCss(css) {
+    return !/\\|@import|image-set\(|url\((?!\s*["']?\s*(?:https?:|cid:|data:image\/))/i.test(css);
   },
 
   /**
