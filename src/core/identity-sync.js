@@ -226,10 +226,11 @@ const IdentitySyncService = {
     };
     // TB identities API uses a single `signature` field; signatureIsPlainText
     // controls whether it's rendered as HTML or plain text.
-    if (serverIdentity.htmlSignature) {
+    const html = serverIdentity.htmlSignature ? this._sanitizeSignature(serverIdentity.htmlSignature) : "";
+    if (html || (serverIdentity.htmlSignature && !serverIdentity.textSignature)) {
       // Set even when nothing is left of it: an update without a signature would keep
       // the one applied before.
-      details.signature = this._sanitizeSignature(serverIdentity.htmlSignature);
+      details.signature = html;
       details.signatureIsPlainText = false;
     } else if (serverIdentity.textSignature) {
       details.signature = serverIdentity.textSignature;
@@ -280,6 +281,14 @@ const IdentitySyncService = {
         el.removeAttribute("style");
         removed++;
       }
+      for (const name of el.getAttributeNames()) {
+        // moz-do-not-send="false" has Thunderbird fetch a web URL and attach what it answers
+        const attaches = name === "moz-do-not-send" && el.getAttribute(name) !== "true";
+        if (attaches || name.startsWith("on")) {
+          el.removeAttribute(name);
+          removed++;
+        }
+      }
       if (el.localName === "style" && !this._isAllowedCss(el.textContent)) {
         drop(el);
       } else if (isImage && hadSource && !el.hasAttribute("src")) {
@@ -293,7 +302,10 @@ const IdentitySyncService = {
     // The parser moves the leading style elements to the head
     const styles = Array.from(doc.head.querySelectorAll("style"), (el) => el.outerHTML);
     // No body left when it was a frameset
-    return styles.join("") + (doc.body?.innerHTML ?? "");
+    const body = doc.body?.innerHTML ?? "";
+    // Only empty markup left around what was removed
+    if (removed && !doc.body?.textContent.trim() && !/<img|background/i.test(body)) return "";
+    return styles.join("") + body;
   },
 
   // An allow list: a relative URL, or a scheme written with control characters, is refused
@@ -302,10 +314,16 @@ const IdentitySyncService = {
     return allowed.test(url);
   },
 
-  // Refuses url() out of the allow list, what names a URL without url(), and the
-  // escapes that could hide either
+  // Refuses url() out of the allow list and what names a URL without url(), written
+  // as is or with CSS escapes
   _isAllowedCss(css) {
-    return !/\\|@import|image-set\(|url\((?!\s*["']?\s*(?:https?:|cid:|data:image\/))/i.test(css);
+    const unescaped = css.replace(/\\(?:([0-9a-f]{1,6})(?:\r\n|\s)?|(\r\n|[\s\S]))/gi, (_, code, char) => {
+      if (!code) return /[\r\n\f]/.test(char) ? "" : char;
+      const point = parseInt(code, 16);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : "\ufffd";
+    });
+    const refused = /@import|image-set\(|image-rect\(|\bsrc\(|url\((?![\s"']*(?:https?:|cid:|data:image\/))/i;
+    return !refused.test(css) && !refused.test(unescaped);
   },
 
   /**

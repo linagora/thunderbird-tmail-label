@@ -17,6 +17,7 @@ class Element {
   }
   hasAttribute(name) { return this.attributes.has(name); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
+  getAttributeNames() { return [...this.attributes.keys()]; }
   removeAttribute(name) { this.attributes.delete(name); }
   querySelectorAll(selector) {
     const names = selector.split(",").map(s => s.trim());
