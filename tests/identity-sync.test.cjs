@@ -210,13 +210,18 @@ test("a server signature can not name a local resource", async () => {
     ['<img src="https://a.org/a.png" srcset="file:///x.png 2x">', '<img src="https://a.org/a.png">'],
     ['<a href="resource://gre/x">A</a>', "<a>A</a>"],
     ['<a href="javascript:x()">A</a>', "<a>A</a>"],
-    ['<table background="file:///x.png"></table>', "<table></table>"],
-    ['<video poster="file:///x.png" src="moz-extension://x"></video>', "<video></video>"],
+    ['<table background="file:///x.png"><tr><td>A</td></tr></table>', "<table><tr><td>A</td></tr></table>"],
+    ['<video poster="file:///x.png" src="moz-extension://x">A</video>', "<video>A</video>"],
     ['<p style="background:url(file:///x)">A</p>', "<p>A</p>"],
     ['<p style="background:URL( \'file:///x\')">A</p>', "<p>A</p>"],
     ['<p style="background:url(https://a.org/a.png),url(file:///x)">A</p>', "<p>A</p>"],
     ['<p style="background:u\\72l(file:///x)">A</p>', "<p>A</p>"],
     ['<p style="background:image-set(&quot;file:///x&quot; 1x)">A</p>', "<p>A</p>"],
+    ['<p style="background:url(\\66ile:///x)">A</p>', "<p>A</p>"],
+    ['<p style="background:-moz-image-rect(&quot;file:///x&quot;,0,1,1,0)">A</p>', "<p>A</p>"],
+    ['<style>@\\69mport "file:///x.css";</style><p>A</p>', "<p>A</p>"],
+    ['<img src="https://a.org/a.png" onerror="x()">', '<img src="https://a.org/a.png">'],
+    ['<a moz-do-not-send="false" href="http://127.0.0.1/">A</a>', '<a href="http://127.0.0.1/">A</a>'],
     ['<style>@import "file:///x.css";</style><p>A</p>', "<p>A</p>"],
     ['<p>A</p><style>p{background:url(file:///x)}</style>', "<p>A</p>"],
     ['<p>A</p><object data="file:///x"></object><iframe src="file:///x"></iframe><link href="file:///x">', "<p>A</p>"],
@@ -234,6 +239,8 @@ test("a server signature keeps its web links, its images and its formatting", as
     '<img src="https://a.org/a.png"><img src="data:image/png;base64,AAAA"><img src="cid:logo">',
     '<p style="background:url(https://a.org/a.png)">A</p>',
     "<style>p{margin:0}</style><p>Alice</p>",
+    "<style>@list l0{mso-level-text:\\F0B7} .x\\:y{color:red}</style><p>Alice</p>",
+    '<img moz-do-not-send="true" src="https://a.org/a.png">',
   ]) {
     assert.equal(identities._buildDetails({ ...ALICE, htmlSignature: html }).signature, html);
   }
@@ -244,4 +251,20 @@ test("a signature with nothing left clears the one applied before", async () => 
   await identities.syncAccount("account1");
   assert.equal(updates[0][1].signature, "");
   assert.equal(updates[0][1].signatureIsPlainText, false);
+});
+
+test("the plain text signature is used when nothing is left of the HTML one", () => {
+  const { identities } = service();
+  const details = identities._buildDetails({
+    ...ALICE, htmlSignature: '<p><img src="/logo.png"></p>', textSignature: "Alice, Linagora",
+  });
+  assert.equal(details.signature, "Alice, Linagora");
+  assert.equal(details.signatureIsPlainText, true);
+});
+
+test("a long run of spaces in the CSS of a signature is checked in linear time", () => {
+  const { identities } = service();
+  const start = Date.now();
+  assert.equal(identities._isAllowedCss(`url(${" ".repeat(200000)}x)`), false);
+  assert.ok(Date.now() - start < 2000);
 });
