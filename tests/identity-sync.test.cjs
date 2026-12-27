@@ -2,6 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const vm = require("node:vm");
+const { DOMParser } = require("./fixtures/dom-parser.cjs");
 
 const load = file => readFileSync(`${__dirname}/../src/${file}`, "utf8");
 
@@ -53,7 +54,7 @@ function service({ bccFails = false, served = [ALICE], deleteFails = () => false
       },
     },
   };
-  const scope = vm.createContext({ browser, console: { log() {}, warn() {}, error() {} } });
+  const scope = vm.createContext({ browser, DOMParser, console: { log() {}, warn() {}, error() {} } });
   vm.runInContext(`${load("core/constants.js")}
 ${load("core/identity-sync.js")}
 this.IdentitySyncService = IdentitySyncService;`, scope);
@@ -195,4 +196,52 @@ test("tells a signature that begins with a \"--\" line from one that does not", 
   assert.equal(starts("-- \r\nAlice", true), true);
   assert.equal(starts("--Alice", true), false);
   assert.equal(starts("<p>--<br>Alice</p>", true), false);
+});
+
+test("a server signature can not name a local resource", async () => {
+  const { identities } = service();
+  const applied = htmlSignature => identities._buildDetails({ ...ALICE, htmlSignature }).signature;
+  for (const [html, expected] of [
+    ['<p>A<img src="file:///etc/passwd"></p>', "<p>A</p>"],
+    ['<p>A<img src=" FILE:///etc/passwd"></p>', "<p>A</p>"],
+    ['<p>A<img src="fi\nle:///etc/passwd"></p>', "<p>A</p>"],
+    ['<p>A<img src="//host/share/a.png"><img src="a.png"></p>', "<p>A</p>"],
+    ['<img srcset="https://a.org/a.png 1x, file:///x.png 2x">', ""],
+    ['<img src="https://a.org/a.png" srcset="file:///x.png 2x">', '<img src="https://a.org/a.png">'],
+    ['<a href="resource://gre/x">A</a>', "<a>A</a>"],
+    ['<a href="javascript:x()">A</a>', "<a>A</a>"],
+    ['<table background="file:///x.png"></table>', "<table></table>"],
+    ['<video poster="file:///x.png" src="moz-extension://x"></video>', "<video></video>"],
+    ['<p style="background:url(file:///x)">A</p>', "<p>A</p>"],
+    ['<p style="background:URL( \'file:///x\')">A</p>', "<p>A</p>"],
+    ['<p style="background:url(https://a.org/a.png),url(file:///x)">A</p>', "<p>A</p>"],
+    ['<p style="background:u\\72l(file:///x)">A</p>', "<p>A</p>"],
+    ['<p style="background:image-set(&quot;file:///x&quot; 1x)">A</p>', "<p>A</p>"],
+    ['<style>@import "file:///x.css";</style><p>A</p>', "<p>A</p>"],
+    ['<p>A</p><style>p{background:url(file:///x)}</style>', "<p>A</p>"],
+    ['<p>A</p><object data="file:///x"></object><iframe src="file:///x"></iframe><link href="file:///x">', "<p>A</p>"],
+    ['<p>A</p><svg><image xlink:href="file:///x"></image></svg><template><img src="file:///x"></template>', "<p>A</p>"],
+  ]) {
+    assert.equal(applied(html), expected, html);
+  }
+});
+
+test("a server signature keeps its web links, its images and its formatting", async () => {
+  const { identities } = service();
+  for (const html of [
+    '<p>--<br><b>Alice</b><br><span style="color:#1e88e5">Linagora</span>, Paris</p>',
+    '<a href="https://linagora.com">L</a><a href="mailto:alice@open-paas.org">M</a><a href="tel:+33100000000">T</a>',
+    '<img src="https://a.org/a.png"><img src="data:image/png;base64,AAAA"><img src="cid:logo">',
+    '<p style="background:url(https://a.org/a.png)">A</p>',
+    "<style>p{margin:0}</style><p>Alice</p>",
+  ]) {
+    assert.equal(identities._buildDetails({ ...ALICE, htmlSignature: html }).signature, html);
+  }
+});
+
+test("a signature with nothing left clears the one applied before", async () => {
+  const { identities, updates } = service({ served: [{ ...ALICE, htmlSignature: '<img src="file:///x.png">' }] });
+  await identities.syncAccount("account1");
+  assert.equal(updates[0][1].signature, "");
+  assert.equal(updates[0][1].signatureIsPlainText, false);
 });
